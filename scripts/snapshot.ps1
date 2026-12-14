@@ -1,4 +1,4 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 <#
 .SYNOPSIS
     Снапшоты виртуальных машин стенда курса «Istio для эксплуатации».
@@ -9,7 +9,7 @@
 
         baseline    — Ubuntu, сеть, инструменты; кластеров ещё нет
         k8s-ready   — два кластера, MetalLB, metrics-server, git daemon
-        mesh-ready  — Istio baseline и bookinfo в mesh (после работы 1.1)
+        mesh-ready  — Istio baseline и bookinfo в mesh (после работы 1.2)
 
     Снимать снапшоты рекомендуется на выключенных ВМ: снапшот выключенной машины
     восстанавливается в предсказуемое состояние. Живую ВМ тоже можно снять, но при

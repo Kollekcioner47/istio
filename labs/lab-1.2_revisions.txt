@@ -23,8 +23,9 @@
 
 ЧТО ПОНАДОБИТСЯ
   - Стенд после работы 1.1: Istio demo, bookinfo, рабочий ingress gateway.
-  - Helm 3.17+ на admin, доступ в интернет для helm-репозитория Istio (или заранее добавленный repo).
-  - Дистрибутив ~/istio-1.25.2 для istioctl и samples.
+  - Helm 3.17+ на admin.
+  - Дистрибутив ~/istio-1.25.2: в нём istioctl, samples и готовые чарты Helm для установки.
+  - Интернет не нужен: чарты берём из дистрибутива, публичный репозиторий Istio не используется.
 
 ПРОВЕРКА СТЕНДА
   Открываем терминал на admin и загружаем окружение:
@@ -52,13 +53,26 @@
   Helm удобнее istioctl в эксплуатации: релиз можно обновлять параметрами, откатывать
   helm rollback, а состояние хранится в кластере как Secret/ConfigMap релиза.
 
-ШАГ 1. Убеждаемся, что Helm видит репозиторий Istio
+ШАГ 1. Смотрим чарты Helm в дистрибутиве
 
-    helm repo add istio https://istio-release.storage.googleapis.com/charts
-    helm repo update
-  ЗАЧЕМ: Helm-чарты Istio лежат в отдельном репозитории; без него установка не начнётся.
-  ВЫ УВИДИТЕ: "istio" already exists with the same configuration (если repo уже был) и
-  "Update Complete. Happy Helming!".
+    ls ~/istio-1.25.2/manifests/charts
+  ЗАЧЕМ: чарты входят в дистрибутив, поэтому установка не зависит от интернета и от
+  доступности публичного репозитория. Каталоги: base, gateway, ztunnel, istio-cni,
+  istio-control/istio-discovery (это чарт istiod).
+  ВЫ УВИДИТЕ: base, default, gateway, gateways, istio-cni, istio-control, ztunnel
+  и файлы README.md, UPDATING-CHARTS.md, install-OpenShift.md.
+
+    helm show chart ~/istio-1.25.2/manifests/charts/istio-control/istio-discovery \
+      | grep -E '^(name|version|appVersion):'
+  ЗАЧЕМ: убедиться, что версия чарта совпадает с версией клиента и control plane.
+  ВЫ УВИДИТЕ: appVersion: 1.25.2, name: istiod, version: 1.25.2.
+
+  Публичный репозиторий Istio — https://istio-release.storage.googleapis.com/charts,
+  чарты в нём те же. На момент проверки он отвечает 403 Forbidden: закрыт доступ к
+  бакету на стороне Google, а не сеть на стенде. Поэтому в курсе мы ставим из
+  дистрибутива. Если у вас репозиторий открывается, добавьте его (helm repo add istio)
+  и в шагах ниже пишите istio/base, istio/istiod, istio/gateway вместо путей к каталогам —
+  результат тот же.
 
 ШАГ 2. Удаляем демонстрационное приложение
 
@@ -82,14 +96,14 @@
 ШАГ 4. Ставим базовый чарт с CRD
 
     k1 create namespace istio-system
-    helm install istio-base istio/base -n istio-system --version 1.25.2 --wait
+    helm install istio-base ~/istio-1.25.2/manifests/charts/base -n istio-system --wait
   ЗАЧЕМ: base ставит CRD и cluster-scoped ресурсы. Один раз на кластер, до istiod.
   ВЫ УВИДИТЕ: STATUS: deployed в выводе helm install.
 
 ШАГ 5. Ставим istiod с ревизией 1-25
 
-    helm install istiod istio/istiod -n istio-system --version 1.25.2 \
-      --set revision=1-25 --set meshConfig.accessLogFile=/dev/stdout \
+    helm install istiod ~/istio-1.25.2/manifests/charts/istio-control/istio-discovery \
+      -n istio-system --set revision=1-25 --set meshConfig.accessLogFile=/dev/stdout \
       --set meshConfig.accessLogEncoding=JSON --wait
   ЗАЧЕМ: ревизия 1-25 фиксируется в теге и в метке подов; accessLogFile сразу включает
   access-логи Envoy — они понадобятся в следующем модуле.
@@ -100,7 +114,7 @@
 
 ШАГ 6. Ставим Ingress Gateway для этой же ревизии
 
-    helm install istio-ingress istio/gateway -n istio-system --version 1.25.2 \
+    helm install istio-ingress ~/istio-1.25.2/manifests/charts/gateway -n istio-system \
       --skip-schema-validation \
       --set name=istio-ingressgateway --set revision=1-25 --wait
 
@@ -143,8 +157,8 @@
 
 ШАГ 9. Ставим вторую ревизию 1-26
 
-    helm install istiod-1-26 istio/istiod -n istio-system --version 1.25.2 \
-      --set revision=1-26 --set meshConfig.accessLogFile=/dev/stdout \
+    helm install istiod-1-26 ~/istio-1.25.2/manifests/charts/istio-control/istio-discovery \
+      -n istio-system --set revision=1-26 --set meshConfig.accessLogFile=/dev/stdout \
       --set meshConfig.accessLogEncoding=JSON --wait
   ЗАЧЕМ: новая ревизия поднимается рядом со старой и пока не обслуживает ни один namespace.
   ВЫ УВИДИТЕ: два пода istiod: istiod-1-25 и istiod-1-26.
@@ -218,12 +232,23 @@
 
 ЕСЛИ ЧТО-ТО ПОШЛО НЕ ТАК
 
+ПРОБЛЕМА: helm repo add с URL репозитория Istio завершается ошибкой 403 Forbidden
+ПРИЧИНА: публичный репозиторий (istio-release.storage.googleapis.com) отдаёт 403:
+  закрыт доступ к бакету на стороне Google, сеть стенда тут ни при чём.
+ЧТО ДЕЛАТЬ:
+  1. Репозиторий не нужен: чарты лежат в дистрибутиве. Проверить:
+       ls ~/istio-1.25.2/manifests/charts
+  2. Ставить из каталогов, как в шагах 4–6: base, gateway и
+     istio-control/istio-discovery вместо istio/base, istio/gateway, istio/istiod.
+  3. Проверить релизы: helm list -n istio-system.
+
 ПРОБЛЕМА: helm install падает с ошибкой про существующие CRD
 ПРИЧИНА: на кластере остались CRD от прежней установки istioctl.
 ЧТО ДЕЛАТЬ:
   1. Проверить: k1 get crd | grep istio.
   2. Удалить остатки: k1 get crd -o name | grep istio | xargs -r k1 delete.
-  3. Переустановить: helm install istio-base istio/base -n istio-system --version 1.25.2 --wait.
+  3. Переустановить из дистрибутива:
+     helm install istio-base ~/istio-1.25.2/manifests/charts/base -n istio-system --wait.
 
 ПРОБЛЕМА: поды bookinfo остались 1/1, sidecar не появился
 ПРИЧИНА: неверная метка на namespace (istio-injection вместо istio.io/rev) либо метка ревизии

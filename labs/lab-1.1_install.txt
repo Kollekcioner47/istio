@@ -210,6 +210,36 @@
   2. Проверить узлы: k1 get nodes.
   3. Проверить, что Calico запущен: k1 get pods -n kube-system | grep calico.
 
+ПРОБЛЕМА: поды istio-ingressgateway, istio-egressgateway и bookinfo висят в
+  Init:CrashLoopBackOff, в логе istio-init — iptables-restore: unable to initialize
+  table 'nat'
+ПРИЧИНА: на узлах кластера не загружен модуль ядра iptable_nat — типично после
+  перезагрузки ВМ. Контейнер istio-init настраивает iptables и без таблицы nat падает,
+  поэтому istio-proxy и приложение не стартуют вовсе. istiod при этом поднимается:
+  у него нет sidecar, и установка выглядит удачной.
+ЧТО ДЕЛАТЬ:
+  1. Убедиться, что причина именно эта — в логе istio-init будет строка про таблицу nat:
+       k1 logs -n istio-system -l app=istio-ingressgateway -c istio-init --tail=10
+     Если bookinfo уже развёрнут, ту же ошибку видно у любого его пода:
+       k1 logs -n bookinfo -l app=productpage -c istio-init --tail=10
+     Пустой вывод — под в цикле перезапусков, добавьте флаг --previous.
+  2. Загрузить модуль на всех узлах cluster-1:
+       for ip in 10.0.2.10 10.0.2.11 10.0.2.12 10.0.2.13 10.0.2.14; do
+         ssh engineer@$ip "sudo modprobe iptable_nat iptable_filter iptable_mangle"
+       done
+  3. Проверить, что таблица nat появилась:
+       ssh engineer@10.0.2.10 "sudo iptables -t nat -L -n | head -3"
+  4. Пересоздать поды gateway: iptables настраивается один раз при старте контейнера,
+     сами поды после исправления не оживут:
+       k1 rollout restart deployment -n istio-system
+  5. Вернуться к тому шагу, где вы остановились, — установку переделывать не нужно:
+       k1 get pods -n istio-system
+     Если bookinfo уже развёрнут (шаг 6), пересоздайте и его, затем дождитесь готовности:
+       k1 rollout restart deployment -n bookinfo
+       k1 wait --for=condition=Ready pods --all -n bookinfo --timeout=180s
+  Чтобы модуль пережил перезагрузку ВМ, его добавляют в /etc/modules-load.d/k8s.conf —
+  это делает преподаватель при сборке стенда (setup-guide, §6.4 и §18).
+
 ПРОБЛЕМА: echo "$INGRESS_HOST" пустой, приложение недоступно
 ПРИЧИНА: MetalLB не выдал внешний IP сервису istio-ingressgateway.
 ЧТО ДЕЛАТЬ:

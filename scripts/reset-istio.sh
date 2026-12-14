@@ -32,13 +32,14 @@ kubectl $K delete namespace istio-system --ignore-not-found
 kubectl $K wait --for=delete namespace/istio-system --timeout=180s >/dev/null 2>&1 || true
 
 echo "== Ставим baseline через Helm =="
-helm repo add istio https://istio-release.storage.googleapis.com/charts >/dev/null 2>&1 || true
-helm repo update >/dev/null
+# Чарты берём из дистрибутива: публичный репозиторий Istio
+# (istio-release.storage.googleapis.com) отдаёт 403 Forbidden.
+CHARTS="$HOME/istio-$V/manifests/charts"
 kubectl $K create namespace istio-system
 
-helm $K install istio-base istio/base -n istio-system --version "$V" --wait
+helm $K install istio-base "$CHARTS/base" -n istio-system --wait
 
-helm $K install istiod istio/istiod -n istio-system --version "$V" \
+helm $K install istiod "$CHARTS/istio-control/istio-discovery" -n istio-system \
   --set revision=1-25 \
   --set meshConfig.accessLogFile=/dev/stdout \
   --set meshConfig.accessLogEncoding=JSON \
@@ -47,7 +48,7 @@ helm $K install istiod istio/istiod -n istio-system --version "$V" \
   --set meshConfig.extensionProviders[0].zipkin.service=zipkin.istio-system.svc.cluster.local \
   --set meshConfig.extensionProviders[0].zipkin.port=9411 --wait
 
-helm $K install istio-ingress istio/gateway -n istio-system --version "$V" \
+helm $K install istio-ingress "$CHARTS/gateway" -n istio-system \
   $SCHEMA_FLAG --set name=istio-ingressgateway --set revision=1-25 --wait
 
 # В чарте gateway targetPort по умолчанию 80, а bookinfo Gateway слушает 8080.

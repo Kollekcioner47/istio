@@ -195,12 +195,20 @@ ssh master1 hostname
 ```bash
 for h in master1 master2 master3 node1 node2 master4 node3; do
   ssh $h "sudo swapoff -a && sudo sed -i '/[[:space:]]swap[[:space:]]/ s/^/#/' /etc/fstab"
-  ssh $h "printf 'overlay\nbr_netfilter\n' | sudo tee /etc/modules-load.d/k8s.conf"
+  ssh $h "printf 'overlay\nbr_netfilter\niptable_nat\niptable_filter\niptable_mangle\n' | sudo tee /etc/modules-load.d/k8s.conf"
   ssh $h "sudo modprobe overlay && sudo modprobe br_netfilter"
+  ssh $h "sudo modprobe iptable_nat iptable_filter iptable_mangle"
   ssh $h "printf 'net.bridge.bridge-nf-call-iptables = 1\nnet.ipv4.ip_forward = 1\n' | sudo tee /etc/sysctl.d/k8s.conf"
   ssh $h "sudo sysctl --system > /dev/null && sudo apt update && sudo apt -y upgrade"
 done
 ```
+
+`iptable_nat` нужен не Kubernetes, а `istio-init` из профиля demo: на этом стенде контейнер
+настраивает классический iptables, которому нужна таблица `nat`. Если модуля нет, `istio-init`
+падает с `iptables-restore: unable to initialize table 'nat'`, и поды gateway и `bookinfo`
+висят в `Init:CrashLoopBackOff`. После перезагрузки ВМ модуль сам не подгружается, поэтому
+строки в `/etc/modules-load.d/k8s.conf` обязательны — одного `modprobe` мало. Симптом и
+лечение для уже собранного стенда — §18.
 
 ### 6.5 `vm-legacy`: приложение на python3
 
@@ -637,7 +645,7 @@ chmod +x ~/renew-certs.sh && ~/renew-certs.sh
 |---|---|---|
 | `baseline` | после раздела 7 | Ubuntu, сеть, инструменты; кластеров нет |
 | `k8s-ready` | после разделов 8–12 | кластеры, MetalLB, metrics-server, git daemon |
-| `mesh-ready` | после работы 1.1 | Istio baseline, bookinfo в mesh |
+| `mesh-ready` | после работы 1.2 | Istio baseline, bookinfo в mesh |
 
 ```powershell
 pwsh -File scripts\snapshot.ps1 -Action take -Name k8s-ready
@@ -669,6 +677,7 @@ pwsh -File scripts\snapshot.ps1 -Action restore -Name k8s-ready    # ВМ вык
 | 13 | `for h in master1 node1 master4 node3 vm-legacy; do ssh $h hostname; done` | 5 имён |
 | 14 | `echo $INGRESS_HOST` (после 1.1) | `192.168.56.240` |
 | 15 | `scripts\snapshot.ps1 -Action list` | `baseline`, `k8s-ready`, `mesh-ready` |
+| 16 | `for h in master1 node1; do ssh $h "lsmod \| grep -c iptable_nat"; done` | `1` — иначе 1.1 упадёт на `istio-init` (§6.4, §18) |
 
 Пункт 14 до работы 1.1 не выполняется: `INGRESS_HOST` пуст, пока нет `istio-ingressgateway`.
 
@@ -706,7 +715,7 @@ pwsh -File scripts\snapshot.ps1 -Action restore -Name k8s-ready    # ВМ вык
 
 ПРОБЛЕМА: узел node1 (10.0.2.13) в статусе NotReady, в кластере 4 узла
 ПРИЧИНА: ВМ потеряла сеть или зависла; это инфраструктурный сбой, не ошибка курса.
-ЧТО ДЕЛАТЬ: 1) `ping -c 2 10.0.2.13` с admin; 2) перезапустить ВМ из консоли VirtualBox; 3) дождаться Ready: `k1 get nodes`; 4) если не поднимается — откатить снапшот `k8s-ready` или пересобрать узел; 5) после возврата проверить `k1 get pods -n bookinfo` (поды перепланируются) и `curl` к productpage.
+ЧТО ДЕЛАТЬ: 1) `ping -c 2 10.0.2.13` с admin; 2) перезапустить ВМ из консоли VirtualBox; 3) дождаться Ready: `k1 get nodes`; 4) если не поднимается — откатить снапшот `mesh-ready` (или `k8s-ready`, если курс ещё не начат) или пересобрать узел; 5) после возврата проверить `k1 get pods -n bookinfo` (поды перепланируются) и `curl` к productpage.
 
 ---
 
@@ -719,13 +728,20 @@ pwsh -File scripts\snapshot.ps1 -Action restore -Name k8s-ready    # ВМ вык
 
 ---
 
-ПРОБЛЕМА: поды bookinfo 0/2, в `istio-init` — `unable to initialize table 'nat'`
-ПРИЧИНА: после перезагрузки ВМ не загружен модуль `iptable_nat` (часто в NAT-сетях VirtualBox).
+ПРОБЛЕМА: `helm repo add istio` или `helm search repo istio/istiod` — `403 Forbidden`
+ПРИЧИНА: публичный репозиторий чартов Istio на GCS (`istio-release.storage.googleapis.com`) закрыт со стороны Google; интернет на стенде при этом работает.
+ЧТО ДЕЛАТЬ: 1) репозиторий не нужен — чарты лежат в дистрибутиве: `ls ~/istio-1.25.2/manifests/charts`; 2) ставить оттуда: `helm install istiod ~/istio-1.25.2/manifests/charts/istio-control/istio-discovery -n istio-system ...`; 3) пересобрать baseline: `bash ~/istio-course/scripts/reset-istio.sh` — он уже на локальных чартах.
+
+---
+
+ПРОБЛЕМА: поды `istio-ingressgateway` и `bookinfo` висят в `Init:CrashLoopBackOff`, в логе `istio-init` — `iptables-restore: unable to initialize table 'nat'`
+ПРИЧИНА: после перезагрузки ВМ не загружен модуль `iptable_nat` (часто в NAT-сетях VirtualBox). `istiod` при этом поднимается — у него нет sidecar, поэтому легко принять установку за удачную.
 ЧТО ДЕЛАТЬ:
-  1. На всех узлах: `sudo modprobe iptable_nat iptable_filter iptable_mangle`.
-  2. Закрепить: `printf 'iptable_nat\niptable_filter\niptable_mangle\n' | sudo tee /etc/modules-load.d/istio.conf`.
-  3. Пересоздать поды: `k1 rollout restart deployment -n bookinfo`.
-  4. Проверить: `k1 get pods -n bookinfo` → 2/2.
+  1. Проверить на узлах: `ssh node1 "lsmod | grep iptable_nat"` — пусто.
+  2. На всех узлах: `sudo modprobe iptable_nat iptable_filter iptable_mangle`.
+  3. Закрепить: `printf 'iptable_nat\niptable_filter\niptable_mangle\n' | sudo tee /etc/modules-load.d/k8s.conf` — в §6.4 эти строки уже есть, на стендах, собранных раньше, их нет.
+  4. Пересоздать поды: `k1 rollout restart deployment -n istio-system` и `k1 rollout restart deployment -n bookinfo` — iptables настраивается один раз при старте контейнера.
+  5. Проверить: `k1 get pods -n istio-system`, `k1 get pods -n bookinfo` → `Running`, у `bookinfo` 2/2.
 
 ---
 
@@ -756,6 +772,7 @@ ArgoCD CLI 2.14.0 и проверяет версии; нужны интерне�
 | Кластеры | `k1 get nodes` — 5 Ready, `k2 get nodes` — 2 Ready |
 | MetalLB, metrics-server | `k1 get ipaddresspool -n metallb-system`, `k1 top nodes` |
 | StorageClass, git daemon | `k1 get sc`, `systemctl status git-daemon` |
+| Чарты Helm для 1.2 | `ls ~/istio-1.25.2/manifests/charts` — `base`, `gateway`, `istio-control` |
 | Снапшоты | `scripts\snapshot.ps1 -Action list` — есть `k8s-ready` |
 
 **Фиксация.** Стенд для слушателей должен быть в состоянии `k8s-ready` (до работы 1.1:
@@ -767,7 +784,7 @@ pwsh -File scripts\snapshot.ps1 -Action list
 ```
 
 Перед каждой группой восстанавливайте его: `-Action restore -Name k8s-ready` (ВМ выключены).
-`mesh-ready` — состояние после 1.1; для старта курса он не подходит, потому что 1.1
+`mesh-ready` — состояние после 1.2; для старта курса он не подходит, потому что 1.1
 устанавливает Istio сама.
 
 **Если в аудитории нет интернета**, образы контейнеров нужно прогреть на стенде с сетью

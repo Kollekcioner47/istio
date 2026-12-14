@@ -83,8 +83,9 @@
 
 ШАГ 2. Включаем multicluster-режим на cluster-1
 
-    helm --kubeconfig "$KUBECONFIG_CLUSTER1" upgrade istiod istio/istiod -n istio-system \
-      --version 1.25.2 --reuse-values \
+    helm --kubeconfig "$KUBECONFIG_CLUSTER1" upgrade istiod \
+      ~/istio-1.25.2/manifests/charts/istio-control/istio-discovery \
+      -n istio-system --reuse-values \
       --set global.meshID=mesh1 \
       --set global.externalIstiod=true \
       --set global.multiCluster.clusterName=cluster1 \
@@ -110,8 +111,9 @@
 
 ШАГ 3. Ставим east-west gateway на cluster-1
 
-    helm --kubeconfig "$KUBECONFIG_CLUSTER1" install istio-eastwestgateway istio/gateway \
-      -n istio-system --version 1.25.2 --skip-schema-validation \
+    helm --kubeconfig "$KUBECONFIG_CLUSTER1" install istio-eastwestgateway \
+      ~/istio-1.25.2/manifests/charts/gateway \
+      -n istio-system --skip-schema-validation \
       --set name=istio-eastwestgateway \
       --set revision=1-25 \
       --set networkGateway=network1 \

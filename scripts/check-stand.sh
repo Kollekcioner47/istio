@@ -35,6 +35,28 @@ n2=$(k2 get nodes --no-headers 2>/dev/null | awk '$2=="Ready"{c++} END{print c+0
 [ "$n1" -eq 5 ] && ok "cluster-1: 5 Ready" || bad "cluster-1: Ready $n1 из 5"
 [ "$n2" -eq 2 ] && ok "cluster-2: 2 Ready" || bad "cluster-2: Ready $n2 из 2"
 
+echo "== Модули ядра для istio-init =="
+# istio-init из профиля demo настраивает классический iptables: без iptable_nat он падает
+# (unable to initialize table 'nat'), и gateway/bookinfo висят в Init:CrashLoopBackOff.
+mod_state() {  # «загружен закреплён» для узла $1; пусто — ssh не отвечает
+  ssh -o ConnectTimeout=3 -o BatchMode=yes "engineer@$1" \
+    'echo "$(lsmod | grep -c "^iptable_nat") $(grep -q iptable_nat /etc/modules-load.d/k8s.conf && echo 1 || echo 0)"' \
+    2>/dev/null
+}
+for ip in 10.0.2.10 10.0.2.11 10.0.2.12 10.0.2.13 10.0.2.14; do
+  loaded=""; saved=""
+  read -r loaded saved <<<"$(mod_state "$ip")"
+  if [ -z "$loaded" ]; then
+    warn "$ip: ssh не отвечает, iptable_nat не проверен"
+  elif [ "$loaded" -lt 1 ]; then
+    bad "$ip: нет iptable_nat — работа 1.1 упадёт на istio-init (modprobe iptable_nat)"
+  elif [ "$saved" != "1" ]; then
+    warn "$ip: iptable_nat загружен, но его нет в /etc/modules-load.d/k8s.conf (пропадёт после перезагрузки)"
+  else
+    ok "$ip: iptable_nat загружен и закреплён"
+  fi
+done
+
 echo "== Компоненты стенда =="
 k1 get ipaddresspool -n metallb-system >/dev/null 2>&1 && ok "MetalLB pool" || bad "нет MetalLB pool"
 k1 get deployment -n kube-system metrics-server >/dev/null 2>&1 && ok "metrics-server" || bad "нет metrics-server"

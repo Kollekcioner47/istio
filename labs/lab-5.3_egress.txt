@@ -38,8 +38,9 @@
   ВЫ УВИДИТЕ: istiod и istio-ingressgateway в 1/1 Running.
 
     k1 get pods -n istio-system -l istio=egressgateway
-    helm repo list | grep istio
-  ВЫ УВИДИТЕ: No resources found и repo istio в списке.
+    ls ~/istio-1.25.2/manifests/charts/gateway
+  ВЫ УВИДИТЕ: No resources found; в каталоге чарта — Chart.yaml, values.yaml, values.schema.json,
+  templates.
 
 ТЕОРИЯ ЗА 5 МИНУТ
   Egress gateway — симметричная ingress gateway точка на выходе из mesh: отдельный
@@ -60,10 +61,10 @@
 
 ШАГ 1. Ставим egress gateway через Helm
 
-    helm install istio-egressgateway istio/gateway -n istio-system --version 1.25.2 \
+    helm install istio-egressgateway ~/istio-1.25.2/manifests/charts/gateway -n istio-system \
       --skip-schema-validation \
       --set name=istio-egressgateway --set revision=1-25 --wait
-  ЗАЧЕМ: чарт istio/gateway с name создаёт сервис и деплой istio-egressgateway в
+  ЗАЧЕМ: чарт gateway с name создаёт сервис и деплой istio-egressgateway в
   ревизии 1-25; метка istio=egressgateway появится автоматически.
   ВЫ УВИДИТЕ: NAME: istio-egressgateway, STATUS: deployed, Installation complete.
   ПРОВЕРИТЬ НА СТЕНДЕ: в docs 1.25 egress ставится istioctl; чарт проверен по исходникам.

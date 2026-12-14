@@ -75,14 +75,16 @@
 
 ШАГ 2. Описываем провайдера в MeshConfig
 
-    helm upgrade istiod istio/istiod -n istio-system --version 1.25.2 --reuse-values \
+    helm upgrade istiod ~/istio-1.25.2/manifests/charts/istio-control/istio-discovery \
+      -n istio-system --reuse-values \
       --set meshConfig.enableTracing=true \
       --set meshConfig.extensionProviders[0].name=jaeger \
       --set meshConfig.extensionProviders[0].zipkin.service=zipkin.istio-system.svc.cluster.local \
       --set meshConfig.extensionProviders[0].zipkin.port=9411 --wait
   ЗАЧЕМ: провайдер — адрес и протокол, по которому прокси отдают спаны. Остальное как в 2.1:
-  меняем установку control plane, --reuse-values сохраняет access-логи, --version держит
-  chart 1.25.2. Имя jaeger произвольно, тип zipkin — потому что Jaeger принимает Zipkin API
+  машиночитаемый вид. Остальное как в 2.1:
+  меняем установку control plane, --reuse-values сохраняет access-логи, а чарт из дистрибутива
+  держит версию 1.25.2. Имя jaeger произвольно, тип zipkin — потому что Jaeger принимает Zipkin API
   на сервисе zipkin:9411.
   ВЫ УВИДИТЕ: Release «istiod» has been upgraded, STATUS: deployed.
   ПРОВЕРИТЬ НА СТЕНДЕ: что спаны действительно доходят до Jaeger через zipkin:9411, а не

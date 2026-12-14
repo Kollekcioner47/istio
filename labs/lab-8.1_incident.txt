@@ -22,7 +22,7 @@
 
 ЧТО ПОНАДОБИТСЯ
   - Доступ к admin (10.0.2.5) по ssh, кластер cluster-1 в состоянии Ready.
-  - Стенд после работы 7.1: Istio baseline, bookinfo в namespace bookinfo с sidecar.
+  - Стенд в состоянии Istio baseline: Istio Helm-ревизия 1-25, bookinfo в mesh.
   - Аддоны наблюдаемости из работы 2.1 — для перекрёстной проверки в Kiali.
   - Скрипт ~/istio-course/incidents/simulate-8.1.sh и шаблон пост-мортема. Интернет не нужен.
 

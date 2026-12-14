@@ -30,7 +30,7 @@
   - cluster-1 с Istio 1.25.2, bookinfo в namespace bookinfo, MetalLB и рабочий $INGRESS_HOST.
   - Control plane, установленный Helm-релизом istiod (так заканчивается работа 1.2).
     Если релиза нет, шаг с helm upgrade не сработает — что делать, см. «ЕСЛИ ЧТО-ТО ПОШЛО НЕ ТАК».
-  - Интернет на admin для helm repo при первом запуске (chart istiod версии 1.25.2).
+  - Интернет не нужен: чарт istiod 1.25.2 берётся из дистрибутива ~/istio-1.25.2.
   - Браузер на рабочем месте студента: аддоны открываются по IP admin.
   - Запас ресурсов на узлах: аддоны небольшие, но Jaeger и Prometheus пишут данные в emptyDir.
 
@@ -178,12 +178,13 @@
 
 ШАГ 4. Включаем access-логи Envoy через meshConfig
 
-    helm upgrade istiod istio/istiod -n istio-system --version 1.25.2 --reuse-values \
+    helm upgrade istiod ~/istio-1.25.2/manifests/charts/istio-control/istio-discovery \
+      -n istio-system --reuse-values \
       --set meshConfig.accessLogFile=/dev/stdout \
       --set meshConfig.accessLogEncoding=JSON --wait
   ЗАЧЕМ: accessLogFile включает журнал запросов Envoy, accessLogEncoding=JSON переводит его в
-  машиночитаемый вид. --reuse-values сохраняет настройки релиза из работ 1.1-1.2, --version
-  фиксирует chart 1.25.2, иначе helm подтянет более новый Istio и сломает версию стенда.
+  машиночитаемый вид. --reuse-values сохраняет настройки релиза из работ 1.1-1.2, а чарт
+  берётся из дистрибутива 1.25.2 — версия зафиксирована самим каталогом.
   ВЫ УВИДИТЕ: Release «istiod» has been upgraded, STATUS: deployed, REVISION увеличился.
 
   Проверяем, что настройка попала в MeshConfig:
@@ -272,12 +273,15 @@ istiod в кластере нет.
      --set meshConfig.accessLogFile=/dev/stdout -y. После него control plane снова управляется
      istioctl, и в работе 2.2 extensionProviders придётся задавать через IstioOperator.
 
-ПРОБЛЕМА: Error: repo istio not found или failed to download «istio/istiod».
-ПРИЧИНА: не добавлен репозиторий Helm с чартами Istio либо нет доступа в интернет.
+ПРОБЛЕМА: Error: repo istio not found, failed to download «istio/istiod» или 403 на index.yaml
+ПРИЧИНА: публичный репозиторий чартов Istio (istio-release.storage.googleapis.com) отдаёт
+  403 Forbidden: доступ к бакету закрыт на стороне Google, сеть стенда тут ни при чём.
 ЧТО ДЕЛАТЬ:
-  1. Добавить репозиторий: helm repo add istio https://istio-release.storage.googleapis.com/charts
-  2. Обновить индекс: helm repo update
-  3. Проверить, что нужная версия видна: helm search repo istio/istiod --version 1.25.2
+  1. Репозиторий не добавлять: чарты лежат в дистрибутиве ~/istio-1.25.2/manifests/charts.
+  2. Привести control plane к baseline скриптом курса — он ставит из этих чартов:
+       bash ~/istio-course/scripts/reset-istio.sh
+  3. Если ставите вручную, чарт istiod — в ~/istio-1.25.2/manifests/charts/istio-control/
+     istio-discovery, чарт gateway — в ~/istio-1.25.2/manifests/charts/gateway.
 
 ПРОБЛЕМА: в access-логах пусто, k1 logs с контейнером istio-proxy ничего не печатает.
 ПРИЧИНА: настройка в MeshConfig применилась, но прокси её ещё не получили; либо смотрят не тот

@@ -58,13 +58,15 @@
 
 ШАГ 1. Смотрим текущие значения чарта istiod
 
-    helm show values istio/istiod --version 1.25.2 | grep -A 12 "^  autoscale"
+    helm show values ~/istio-1.25.2/manifests/charts/istio-control/istio-discovery \
+      | grep -A 12 "^  autoscale"
   ЗАЧЕМ: убедиться в именах параметров именно вашей версии чарта, а не верить конспекту.
   ВЫ УВИДИТЕ: autoscaleEnabled, autoscaleMin, autoscaleMax, cpu.targetAverageUtilization.
 
 ШАГ 2. Включаем HPA для istiod
 
-    helm upgrade istiod istio/istiod -n istio-system --version 1.25.2 --reuse-values \
+    helm upgrade istiod ~/istio-1.25.2/manifests/charts/istio-control/istio-discovery \
+      -n istio-system --reuse-values \
       --set pilot.autoscaleEnabled=true \
       --set pilot.autoscaleMin=2 \
       --set pilot.autoscaleMax=3 \
@@ -289,7 +291,8 @@
     for i in 1 2 3 4 5 6 7 8 9 10; do
       k1 delete namespace "load-$i" --ignore-not-found
     done
-    helm upgrade istiod istio/istiod -n istio-system --version 1.25.2 --reuse-values \
+    helm upgrade istiod ~/istio-1.25.2/manifests/charts/istio-control/istio-discovery \
+      -n istio-system --reuse-values \
       --set pilot.autoscaleEnabled=false --wait
     k1 get pods -n istio-system
   ВЫ УВИДИТЕ: тестовые namespace'ы удалены, istiod в одной реплике — baseline восстановлен.
