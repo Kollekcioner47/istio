@@ -30,7 +30,7 @@
   - Стенд после работы 6.1: istioctl remote-clusters показывает synced для cluster1 и
     cluster2, east-west gateway имеет внешний IP.
   - ВМ 10.0.2.20 (Ubuntu) с доступом по ssh с admin; ключ настроен в setup-guide.
-  - На ВМ: python3 и интернет для скачивания пакета istio-sidecar.deb версии 1.25.2.
+  - На ВМ: python3 и интернет для скачивания пакета istio-sidecar.deb 1.25.2 (blob.istio.io).
   - На admin: дистрибутив ~/istio-1.25.2, istioctl в PATH через env.sh.
 
 ПРОВЕРКА СТЕНДА
@@ -183,11 +183,16 @@ EOF
     ssh engineer@10.0.2.20
   Дальше команды выполняются на ВМ (приглашение puppet):
 
-    curl -LO https://storage.googleapis.com/istio-release/releases/1.25.2/deb/istio-sidecar.deb
+    curl -fLO https://blob.istio.io/istio-release/releases/1.25.2/deb/istio-sidecar.deb
+    echo "02bccaadfe90e7ee6d29d39b89add971fbe910a8eb5b082feb17395fe60b6b3e  istio-sidecar.deb" \
+      | sha256sum -c -
     sudo dpkg -i istio-sidecar.deb
   ЗАЧЕМ: пакет istio-sidecar содержит агент, Envoy и systemd-юнит istio. Версия пакета
-  обязана совпадать с версией control plane — 1.25.2.
-  ВЫ УВИДИТЕ: "Setting up istio-sidecar (1.25.2)" и созданный юнит istio.service.
+  обязана совпадать с версией control plane — 1.25.2. Артефакты Istio переехали с
+  storage.googleapis.com (он отдаёт 403) на blob.istio.io; checksum сверяем, чтобы
+  не принять за пакет страницу ошибки прокси.
+  ВЫ УВИДИТЕ: "istio-sidecar.deb: OK", "Setting up istio-sidecar (1.25.2)" и созданный
+  юнит istio.service.
 
     sudo mkdir -p /etc/certs /var/run/secrets/tokens /etc/istio/config /etc/istio/proxy
     sudo mkdir -p /var/run/secrets/istio
@@ -265,6 +270,14 @@ EOF
   HTTP 200 на основном приложении — mesh не сломан.
 
 ЕСЛИ ЧТО-ТО ПОШЛО НЕ ТАК
+
+ПРОБЛЕМА: скачивание istio-sidecar.deb с storage.googleapis.com завершается 403
+ПРИЧИНА: старый адрес артефактов Istio закрыт; пакет перенесён на blob.istio.io.
+ЧТО ДЕЛАТЬ:
+  1. Скачать по адресу из шага 6: blob.istio.io/istio-release/releases/1.25.2/deb/istio-sidecar.deb.
+  2. Если blob.istio.io недоступен с ВМ — скачать пакет на admin и скопировать:
+       scp ~/istio-sidecar.deb engineer@10.0.2.20:~
+     затем на ВМ: sudo dpkg -i ~/istio-sidecar.deb.
 
 ПРОБЛЕМА: istioctl x workload entry configure падает с "configmap istio-ca-root-cert was
 not found" или "configmap istio was not found"
