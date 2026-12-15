@@ -177,7 +177,13 @@
       policies=db ttl=1h
   ЗАЧЕМ: роль связывает ServiceAccount db в namespace bookinfo с policy db: чужой SA токен
   не получит.
-  ВЫ УВИДИТЕ: Success! Data written to: auth/kubernetes/role/db.
+  ВЫ УВИДИТЕ: Success! Data written to: auth/kubernetes/role/db. В новых версиях Vault
+  (1.21+) перед этой строкой может появиться предупреждение "Role db does not have an
+  audience configured": это не ошибка. audience в роли — дополнительная проверка JWT:
+  если он там указан, Vault требует совпадения с claim aud у токена. Vault Agent Injector
+  в этой лабе передаёт обычный ServiceAccount-токен пода, поэтому задавать audience не
+  нужно — с произвольным значением вход в Vault сломался бы (403). Параметр имел бы
+  смысл только с projected ServiceAccount-токеном, выпущенным на тот же audience.
 
 ШАГ 7. Разворачиваем StatefulSet с headless-сервисом и ServiceEntry
 
@@ -277,7 +283,7 @@ EOF
 
 ШАГ 9. Убираем Vault и возвращаем baseline
 
-    k1 delete serviceentry db-headless statefulset db service db serviceaccount db \
+    k1 delete serviceentry/db-headless statefulset/db service/db serviceaccount/db \
       -n bookinfo --ignore-not-found
   ЗАЧЕМ: сначала workload и его сетевые объекты, потом Vault.
   ВЫ УВИДИТЕ: четыре строки deleted.
