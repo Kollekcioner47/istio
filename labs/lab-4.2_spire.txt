@@ -115,32 +115,32 @@
 ШАГ 3. Описываем регистрации через ClusterSPIFFEID
 
     k1 apply -f - <<'EOF'
-    apiVersion: spire.spiffe.io/v1alpha1
-    kind: ClusterSPIFFEID
-    metadata:
-      name: istio-ingressgateway-reg
-    spec:
-      spiffeIDTemplate: >-
-        spiffe://{{ .TrustDomain }}/ns/{{ .PodMeta.Namespace }}/sa/{{ .PodSpec.ServiceAccountName }}
-      workloadSelectorTemplates:
-        - "k8s:ns:istio-system"
-        - "k8s:sa:istio-ingressgateway-service-account"
-    EOF
+apiVersion: spire.spiffe.io/v1alpha1
+kind: ClusterSPIFFEID
+metadata:
+  name: istio-ingressgateway-reg
+spec:
+  spiffeIDTemplate: >-
+    spiffe://{{ .TrustDomain }}/ns/{{ .PodMeta.Namespace }}/sa/{{ .PodSpec.ServiceAccountName }}
+  workloadSelectorTemplates:
+    - "k8s:ns:istio-system"
+    - "k8s:sa:istio-ingressgateway-service-account"
+EOF
 
     k1 apply -f - <<'EOF'
-    apiVersion: spire.spiffe.io/v1alpha1
-    kind: ClusterSPIFFEID
-    metadata:
-      name: istio-sidecar-reg
-    spec:
-      spiffeIDTemplate: >-
-        spiffe://{{ .TrustDomain }}/ns/{{ .PodMeta.Namespace }}/sa/{{ .PodSpec.ServiceAccountName }}
-      podSelector:
-        matchLabels:
-          spiffe.io/spire-managed-identity: "true"
-      workloadSelectorTemplates:
-        - "k8s:ns:bookinfo"
-    EOF
+apiVersion: spire.spiffe.io/v1alpha1
+kind: ClusterSPIFFEID
+metadata:
+  name: istio-sidecar-reg
+spec:
+  spiffeIDTemplate: >-
+    spiffe://{{ .TrustDomain }}/ns/{{ .PodMeta.Namespace }}/sa/{{ .PodSpec.ServiceAccountName }}
+  podSelector:
+    matchLabels:
+      spiffe.io/spire-managed-identity: "true"
+  workloadSelectorTemplates:
+    - "k8s:ns:bookinfo"
+EOF
   ЗАЧЕМ: SPIRE выдаёт SVID только зарегистрированным. Controller manager смотрит на
   ClusterSPIFFEID и создаёт entry, когда появляется подходящий под.
   Первый объект — для ingress gateway в istio-system, второй — для sidecar в bookinfo.
@@ -150,56 +150,56 @@
 ШАГ 4. Готовим IstioOperator с CSI-монтированием
 
     cat > ~/istio-spire.yaml <<'EOF'
-    apiVersion: install.istio.io/v1alpha1
-    kind: IstioOperator
-    metadata:
-      namespace: istio-system
-    spec:
-      profile: default
-      meshConfig:
-        trustDomain: example.org
-      values:
-        sidecarInjectorWebhook:
-          templates:
-            spire: |
-              labels:
-                spiffe.io/spire-managed-identity: "true"
-              spec:
-                containers:
-                  - name: istio-proxy
-                    volumeMounts:
-                      - name: spire
-                        mountPath: /run/secrets/workload-spiffe-uds
-                        readOnly: true
-                volumes:
+apiVersion: install.istio.io/v1alpha1
+kind: IstioOperator
+metadata:
+  namespace: istio-system
+spec:
+  profile: default
+  meshConfig:
+    trustDomain: example.org
+  values:
+    sidecarInjectorWebhook:
+      templates:
+        spire: |
+          labels:
+            spiffe.io/spire-managed-identity: "true"
+          spec:
+            containers:
+              - name: istio-proxy
+                volumeMounts:
                   - name: spire
-                    csi:
-                      driver: "csi.spiffe.io"
-                      readOnly: true
-      components:
-        ingressGateways:
-          - name: istio-ingressgateway
-            enabled: true
-            label:
-              istio: ingressgateway
-            k8s:
-              overlays:
-              - apiVersion: apps/v1
-                kind: Deployment
-                name: istio-ingressgateway
-                patches:
-                - path: spec.template.spec.volumes.[name:spire]
-                  value:
-                    name: spire
-                    csi:
-                      driver: "csi.spiffe.io"
-                      readOnly: true
-                - path: spec.template.spec.containers.[name:istio-proxy].volumeMounts.[name:spire]
-                  value:
-                    name: spire
-                    mountPath: "/run/secrets/workload-spiffe-uds"
+                    mountPath: /run/secrets/workload-spiffe-uds
                     readOnly: true
-    EOF
+            volumes:
+              - name: spire
+                csi:
+                  driver: "csi.spiffe.io"
+                  readOnly: true
+  components:
+    ingressGateways:
+      - name: istio-ingressgateway
+        enabled: true
+        label:
+          istio: ingressgateway
+        k8s:
+          overlays:
+          - apiVersion: apps/v1
+            kind: Deployment
+            name: istio-ingressgateway
+            patches:
+            - path: spec.template.spec.volumes.[name:spire]
+              value:
+                name: spire
+                csi:
+                  driver: "csi.spiffe.io"
+                  readOnly: true
+            - path: spec.template.spec.containers.[name:istio-proxy].volumeMounts.[name:spire]
+              value:
+                name: spire
+                mountPath: "/run/secrets/workload-spiffe-uds"
+                readOnly: true
+EOF
   ЗАЧЕМ: три изменения в установке. meshConfig.trustDomain — общая доверенная область.
   Шаблон spire — то, что вебхук инъекции добавит поду с аннотацией inject.istio.io/templates:
   метку для ClusterSPIFFEID, CSI-том и его монтирование в istio-proxy. Патчи в components

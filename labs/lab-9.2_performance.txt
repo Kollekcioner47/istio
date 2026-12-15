@@ -109,32 +109,32 @@
     k1 label namespace tuned istio.io/rev=1-25
 
     cat <<'EOF' | k1 apply -n tuned -f -
-    apiVersion: apps/v1
-    kind: Deployment
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: httpbin
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: httpbin
+  template:
     metadata:
-      name: httpbin
+      labels:
+        app: httpbin
+      annotations:
+        sidecar.istio.io/proxyCPU: "100m"
+        sidecar.istio.io/proxyCPULimit: "500m"
+        sidecar.istio.io/proxyMemory: "64Mi"
+        sidecar.istio.io/proxyMemoryLimit: "128Mi"
+        sidecar.istio.io/proxyConcurrency: "2"
     spec:
-      replicas: 1
-      selector:
-        matchLabels:
-          app: httpbin
-      template:
-        metadata:
-          labels:
-            app: httpbin
-          annotations:
-            sidecar.istio.io/proxyCPU: "100m"
-            sidecar.istio.io/proxyCPULimit: "500m"
-            sidecar.istio.io/proxyMemory: "64Mi"
-            sidecar.istio.io/proxyMemoryLimit: "128Mi"
-            sidecar.istio.io/proxyConcurrency: "2"
-        spec:
-          containers:
-            - name: httpbin
-              image: mccutchen/go-httpbin:v2.14.1
-              ports:
-                - containerPort: 8080
-    EOF
+      containers:
+        - name: httpbin
+          image: mccutchen/go-httpbin:v2.14.1
+          ports:
+            - containerPort: 8080
+EOF
 
     k1 wait --for=condition=Ready pods --all -n tuned --timeout=120s
   ЗАЧЕМ: аннотации применяются при инъекции sidecar — под должен быть создан после них.
@@ -195,18 +195,18 @@
 ШАГ 9. Ограничиваем область выдачи xDS ресурсом Sidecar
 
     cat <<'EOF' | k1 apply -n bookinfo -f -
-    apiVersion: networking.istio.io/v1
-    kind: Sidecar
-    metadata:
-      name: productpage-scope
-    spec:
-      workloadSelector:
-        labels:
-          app: productpage
-      egress:
-        - hosts:
-            - "bookinfo/reviews.bookinfo.svc.cluster.local"
-    EOF
+apiVersion: networking.istio.io/v1
+kind: Sidecar
+metadata:
+  name: productpage-scope
+spec:
+  workloadSelector:
+    labels:
+      app: productpage
+  egress:
+    - hosts:
+        - "bookinfo/reviews.bookinfo.svc.cluster.local"
+EOF
 
     k1 rollout restart deployment -n bookinfo productpage-v1
     k1 wait --for=condition=Ready pods --all -n bookinfo --timeout=180s

@@ -86,15 +86,15 @@
 ШАГ 2. Применяем PERMISSIVE явно
 
     k1 apply -f - <<'EOF'
-    apiVersion: security.istio.io/v1
-    kind: PeerAuthentication
-    metadata:
-      name: default
-      namespace: istio-system
-    spec:
-      mtls:
-        mode: PERMISSIVE
-    EOF
+apiVersion: security.istio.io/v1
+kind: PeerAuthentication
+metadata:
+  name: default
+  namespace: istio-system
+spec:
+  mtls:
+    mode: PERMISSIVE
+EOF
   ЗАЧЕМ: зафиксировать исходный режим объектом, а не «по умолчанию»: дальше меняем только mode.
   ВЫ УВИДИТЕ: peerauthentication.security.istio.io/default created.
 
@@ -104,15 +104,15 @@
 ШАГ 3. Переключаемся на STRICT
 
     k1 apply -f - <<'EOF'
-    apiVersion: security.istio.io/v1
-    kind: PeerAuthentication
-    metadata:
-      name: default
-      namespace: istio-system
-    spec:
-      mtls:
-        mode: STRICT
-    EOF
+apiVersion: security.istio.io/v1
+kind: PeerAuthentication
+metadata:
+  name: default
+  namespace: istio-system
+spec:
+  mtls:
+    mode: STRICT
+EOF
   ЗАЧЕМ: STRICT запрещает всё, что не mTLS. Это целевое состояние всего mesh на весь курс.
   ВЫ УВИДИТЕ: peerauthentication.security.istio.io/default configured.
 
@@ -151,21 +151,21 @@
 ШАГ 5. Разрешаем доступ к reviews по ServiceAccount
 
     k1 apply -f - <<'EOF'
-    apiVersion: security.istio.io/v1
-    kind: AuthorizationPolicy
-    metadata:
-      name: reviews-allow-productpage
-      namespace: bookinfo
-    spec:
-      selector:
-        matchLabels:
-          app: reviews
-      action: ALLOW
-      rules:
-        - from:
-            - source:
-                principals: ["cluster.local/ns/bookinfo/sa/bookinfo-productpage"]
-    EOF
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: reviews-allow-productpage
+  namespace: bookinfo
+spec:
+  selector:
+    matchLabels:
+      app: reviews
+  action: ALLOW
+  rules:
+    - from:
+        - source:
+            principals: ["cluster.local/ns/bookinfo/sa/bookinfo-productpage"]
+EOF
   ЗАЧЕМ: selector выбирает workload reviews; правило разрешает запросы только с principal
   productpage. У остальных этот ServiceAccount не совпадёт.
   ВЫ УВИДИТЕ: authorizationpolicy.security.istio.io/reviews-allow-productpage created.
@@ -182,21 +182,21 @@
 ШАГ 6. Добавляем DENY и смотрим приоритет
 
     k1 apply -f - <<'EOF'
-    apiVersion: security.istio.io/v1
-    kind: AuthorizationPolicy
-    metadata:
-      name: reviews-deny-post
-      namespace: bookinfo
-    spec:
-      selector:
-        matchLabels:
-          app: reviews
-      action: DENY
-      rules:
-        - to:
-            - operation:
-                methods: ["POST"]
-    EOF
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: reviews-deny-post
+  namespace: bookinfo
+spec:
+  selector:
+    matchLabels:
+      app: reviews
+  action: DENY
+  rules:
+    - to:
+        - operation:
+            methods: ["POST"]
+EOF
   ЗАЧЕМ: DENY вычисляется раньше ALLOW, поэтому запрет POST перекрывает разрешение.
   ВЫ УВИДИТЕ: authorizationpolicy.security.istio.io/reviews-deny-post created.
 
@@ -210,16 +210,16 @@
 ШАГ 7. Инцидент: пустая ALLOW-политика отрезает productpage
 
     k1 apply -f - <<'EOF'
-    apiVersion: security.istio.io/v1
-    kind: AuthorizationPolicy
-    metadata:
-      name: productpage-empty
-      namespace: bookinfo
-    spec:
-      selector:
-        matchLabels:
-          app: productpage
-    EOF
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: productpage-empty
+  namespace: bookinfo
+spec:
+  selector:
+    matchLabels:
+      app: productpage
+EOF
   ЗАЧЕМ: воспроизвести типовую аварию: коллега создал ALLOW-политику и не добавил rules.
   ВЫ УВИДИТЕ: authorizationpolicy.security.istio.io/productpage-empty created.
 
@@ -250,24 +250,24 @@
 ШАГ 9. Исправляем политику
 
     k1 apply -f - <<'EOF'
-    apiVersion: security.istio.io/v1
-    kind: AuthorizationPolicy
-    metadata:
-      name: productpage-empty
-      namespace: bookinfo
-    spec:
-      selector:
-        matchLabels:
-          app: productpage
-      action: ALLOW
-      rules:
-        - from:
-            - source:
-                namespaces: ["istio-system"]
-          to:
-            - operation:
-                methods: ["GET"]
-    EOF
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: productpage-empty
+  namespace: bookinfo
+spec:
+  selector:
+    matchLabels:
+      app: productpage
+  action: ALLOW
+  rules:
+    - from:
+        - source:
+            namespaces: ["istio-system"]
+      to:
+        - operation:
+            methods: ["GET"]
+EOF
   ЗАЧЕМ: добавить разрешающее правило для ingress gateway: он живёт в namespace istio-system.
   ВЫ УВИДИТЕ: authorizationpolicy.security.istio.io/productpage-empty configured.
 

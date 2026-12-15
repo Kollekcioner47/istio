@@ -92,72 +92,72 @@
 
     mkdir -p ~/istio-gitops/overlays/production
     cat <<'EOF' > ~/istio-gitops/overlays/production/gateway.yaml
-    apiVersion: networking.istio.io/v1
-    kind: Gateway
-    metadata:
-      name: bookinfo-gateway
-      namespace: bookinfo
-    spec:
-      selector:
-        istio: ingressgateway
-      servers:
-        - port:
-            number: 80
-            name: http
-            protocol: HTTP
-          hosts:
-            - "*"
-    EOF
-
-    cat <<'EOF' > ~/istio-gitops/overlays/production/virtualservice.yaml
-    apiVersion: networking.istio.io/v1
-    kind: VirtualService
-    metadata:
-      name: bookinfo
-      namespace: bookinfo
-    spec:
+apiVersion: networking.istio.io/v1
+kind: Gateway
+metadata:
+  name: bookinfo-gateway
+  namespace: bookinfo
+spec:
+  selector:
+    istio: ingressgateway
+  servers:
+    - port:
+        number: 80
+        name: http
+        protocol: HTTP
       hosts:
         - "*"
-      gateways:
-        - bookinfo-gateway
-      http:
-        - match:
-            - uri:
-                prefix: /productpage
-          route:
-            - destination:
-                host: productpage
-                port:
-                  number: 9080
-    EOF
+EOF
+
+    cat <<'EOF' > ~/istio-gitops/overlays/production/virtualservice.yaml
+apiVersion: networking.istio.io/v1
+kind: VirtualService
+metadata:
+  name: bookinfo
+  namespace: bookinfo
+spec:
+  hosts:
+    - "*"
+  gateways:
+    - bookinfo-gateway
+  http:
+    - match:
+        - uri:
+            prefix: /productpage
+      route:
+        - destination:
+            host: productpage
+            port:
+              number: 9080
+EOF
 
     cat <<'EOF' > ~/istio-gitops/overlays/production/destinationrule.yaml
-    apiVersion: networking.istio.io/v1
-    kind: DestinationRule
-    metadata:
-      name: productpage
-      namespace: bookinfo
-    spec:
-      host: productpage
-      trafficPolicy:
-        connectionPool:
-          tcp:
-            maxConnections: 100
-    EOF
+apiVersion: networking.istio.io/v1
+kind: DestinationRule
+metadata:
+  name: productpage
+  namespace: bookinfo
+spec:
+  host: productpage
+  trafficPolicy:
+    connectionPool:
+      tcp:
+        maxConnections: 100
+EOF
   ЗАЧЕМ: это те же объекты, что мы применяли руками, но теперь они живут в Git.
   ВЫ УВИДИТЕ: файлы созданы, ошибок нет.
 
 ШАГ 5. Собираем Kustomize-overlay для production
 
     cat <<'EOF' > ~/istio-gitops/overlays/production/kustomization.yaml
-    apiVersion: kustomize.config.k8s.io/v1beta1
-    kind: Kustomization
-    resources:
-      - gateway.yaml
-      - virtualservice.yaml
-      - destinationrule.yaml
-    namespace: bookinfo
-    EOF
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - gateway.yaml
+  - virtualservice.yaml
+  - destinationrule.yaml
+namespace: bookinfo
+EOF
 
     cat ~/istio-gitops/overlays/production/kustomization.yaml
   ЗАЧЕМ: overlay — точка входа для ArgoCD; один каталог на окружение. Файлы лежат
@@ -195,25 +195,25 @@
 ШАГ 8. Создаём Application
 
     cat <<'EOF' | k1 apply -f -
-    apiVersion: argoproj.io/v1alpha1
-    kind: Application
-    metadata:
-      name: istio-config
-      namespace: argocd
-    spec:
-      project: default
-      source:
-        repoURL: git://10.0.2.5/istio-config.git
-        targetRevision: main
-        path: overlays/production
-      destination:
-        server: https://kubernetes.default.svc
-        namespace: bookinfo
-      syncPolicy:
-        automated:
-          prune: true
-          selfHeal: true
-    EOF
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: istio-config
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: git://10.0.2.5/istio-config.git
+    targetRevision: main
+    path: overlays/production
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: bookinfo
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+EOF
   ЗАЧЕМ: repoURL — git:// (не file://): ArgoCD работает в поде и не видит домашний каталог admin.
   ВЫ УВИДИТЕ: application.argoproj.io/istio-config created.
 
@@ -229,31 +229,31 @@
 ШАГ 10. Меняем конфигурацию через Git
 
     cat <<'EOF' > ~/istio-gitops/overlays/production/virtualservice.yaml
-    apiVersion: networking.istio.io/v1
-    kind: VirtualService
-    metadata:
-      name: bookinfo
-      namespace: bookinfo
-    spec:
-      hosts:
-        - "*"
-      gateways:
-        - bookinfo-gateway
-      http:
-        - match:
-            - uri:
-                prefix: /productpage
-          corsPolicy:
-            allowOrigins:
-              - exact: https://myapp.example.com
-            allowMethods:
-              - GET
-          route:
-            - destination:
-                host: productpage
-                port:
-                  number: 9080
-    EOF
+apiVersion: networking.istio.io/v1
+kind: VirtualService
+metadata:
+  name: bookinfo
+  namespace: bookinfo
+spec:
+  hosts:
+    - "*"
+  gateways:
+    - bookinfo-gateway
+  http:
+    - match:
+        - uri:
+            prefix: /productpage
+      corsPolicy:
+        allowOrigins:
+          - exact: https://myapp.example.com
+        allowMethods:
+          - GET
+      route:
+        - destination:
+            host: productpage
+            port:
+              number: 9080
+EOF
 
     cd ~/istio-gitops
     git add .
@@ -292,34 +292,34 @@
   ВЫ УВИДИТЕ: application deleted.
 
     cat <<'EOF' | k1 apply -f -
-    apiVersion: argoproj.io/v1alpha1
-    kind: ApplicationSet
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: istio-multi-cluster
+  namespace: argocd
+spec:
+  generators:
+    - list:
+        elements:
+          - cluster: cluster-1
+            url: https://kubernetes.default.svc
+  template:
     metadata:
-      name: istio-multi-cluster
-      namespace: argocd
+      name: 'istio-config-{{cluster}}'
     spec:
-      generators:
-        - list:
-            elements:
-              - cluster: cluster-1
-                url: https://kubernetes.default.svc
-      template:
-        metadata:
-          name: 'istio-config-{{cluster}}'
-        spec:
-          project: default
-          source:
-            repoURL: git://10.0.2.5/istio-config.git
-            targetRevision: main
-            path: overlays/production
-          destination:
-            server: '{{url}}'
-            namespace: bookinfo
-          syncPolicy:
-            automated:
-              prune: true
-              selfHeal: true
-    EOF
+      project: default
+      source:
+        repoURL: git://10.0.2.5/istio-config.git
+        targetRevision: main
+        path: overlays/production
+      destination:
+        server: '{{url}}'
+        namespace: bookinfo
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+EOF
 
     argocd app list
   ВЫ УВИДИТЕ: приложение istio-config-cluster-1 в статусе Synced.
