@@ -1,0 +1,386 @@
+Лабораторная работа 6.1 (вариант Б): Multicluster primary-primary
+
+КУРС:          Istio для эксплуатации
+МОДУЛЬ:        6. Multicluster и Mesh Expansion
+РАБОТА:        6.1
+ВАРИАНТ:       Б
+ДЛИТЕЛЬНОСТЬ:  120 минут
+СЛОЖНОСТЬ:     hard
+ТИП:           individual
+СОСТОЯНИЕ ДО:  Istio 1.25.2 (Helm, ревизия 1-25) на cluster-1, bookinfo с sidecar в mesh,
+               cluster-2 собран и отвечает через k2; Istio на cluster-2 ещё нет
+СОСТОЯНИЕ ПОСЛЕ: primary-primary: свой istiod в каждом кластере, общий root CA, remote secrets
+               в обе стороны, bookinfo в двух кластерах; на cluster-1 east-west gateway и
+               выставленный istiod для работы 6.2
+СЛЕДУЮЩАЯ:     lab-6.2_mesh_expansion.txt
+
+ЦЕЛИ РАБОТЫ
+  - Настроить оба кластера как primary с общим meshID, network и общим корнем доверия.
+  - Обменяться remote secrets и увидеть, что каждый istiod знает endpoints обоих кластеров.
+  - Проверить, что трафик reviews уходит в оба кластера, и понять отличия от primary-remote.
+
+ЧТО МЫ СДЕЛАЕМ
+  В отличие от варианта А (primary-remote), на cluster-2 не будет remote-профиля: поднимем там собственный
+  istiod. Сгенерируем общий root CA и по промежуточному CA на каждый кластер, положим их
+  в secret cacerts, обменяемся remote secrets и проверим сквозной service discovery. Для
+  следующей работы 6.2 оставим на cluster-1 east-west gateway и публикацию istiod.
+
+ЧТО ПОНАДОБИТСЯ
+  - Доступ к admin (10.0.2.5) по ssh и baseline cluster-1.
+  - cluster-2: master4 10.0.2.15 и node3 10.0.2.16, k2 get nodes отвечает.
+  - На cluster-2 нет ни Istio, ни bookinfo.
+  - Образы istio/pilot и istio/proxyv2 на узлах cluster-2 или интернет для их загрузки.
+  - Маршруты pod-сетей между кластерами из setup-guide §8.2a.
+  - MetalLB на cluster-1: east-west gateway должен получить внешний IP.
+  - На admin: ~/istio-1.25.2, make, openssl, istioctl в PATH через env.sh.
+
+ПРОВЕРКА СТЕНДА
+  Открываем терминал на admin и загружаем окружение:
+    ssh engineer@10.0.2.5
+    source ~/istio-course/scripts/env.sh
+
+  cluster-1 в baseline:
+    istioctl version
+    k1 get pods -n bookinfo
+  ВЫ УВИДИТЕ: client и control plane 1.25.2, у подов bookinfo READY 2/2.
+
+  Если перед этим делали вариант А (primary-remote), cluster-2 уже содержит Istio.
+  Верните исходное состояние и повторите проверку:
+    KUBECONFIG="$KUBECONFIG_CLUSTER2" istioctl uninstall --purge -y
+    k2 delete namespace istio-system --ignore-not-found
+    k2 delete namespace bookinfo --ignore-not-found
+    bash ~/istio-course/scripts/reset-istio.sh
+    source ~/istio-course/scripts/env.sh
+
+  cluster-2 без Istio:
+    k2 get nodes
+    k2 get pods -n istio-system
+  ВЫ УВИДИТЕ: master4 и node3 Ready; namespace istio-system не найден или пуст.
+
+ТЕОРИЯ ЗА 5 МИНУТ
+  В primary-primary каждый кластер остаётся самостоятельным control plane. istiod
+  cluster-1 обслуживает свои прокси и по remote secret читает API cluster-2; istiod
+  cluster-2 делает наоборот. Service discovery объединяет endpoints обоих кластеров.
+  Это убирает единую точку отказа control plane, но требует одинаковых meshID, trust
+  domain и network в обоих кластерах, а манифесты политик и маршрутизации применяются
+  к каждому кластеру отдельно.
+
+  В primary-primary не нужны профиль remote и аннотация
+  topology.istio.io/controlPlaneClusters: они описывают namespace, которым управляет
+  чужой control plane. Каждый istiod управляет своим кластером сам.
+
+  Для mTLS между кластерами нужен общий корень доверия. В работе создаётся один root CA
+  и по промежуточному CA на кластер; оба intermediate подписаны общим root. Их кладут
+  в secret cacerts в istio-system, и istiod использует их вместо самоподписанного CA по
+  умолчанию. Ключ root — секрет: в production его держат вне кластеров, здесь учебный
+  стенд оставляет его в ~/mc-certs.
+
+  В primary-remote у remote-кластера не было своего istiod, и он ходил к control plane
+  через east-west gateway. Здесь у cluster-2 свой istiod, поэтому для управления gateway
+  не нужен. Мы все же поставим east-west gateway на cluster-1 и опубликуем через него
+  istiod: это понадобится работе 6.2, где ВМ должна достучаться до control plane. В
+  многосетевом primary-primary такой gateway нужен в каждом кластере; у нас оба
+  кластера в одной сети network1, и трафик между подами идёт напрямую.
+
+  Ещё одно отличие от варианта А: istioctl proxy-status на cluster-1 показывает только
+  прокси, подключённые к istiod cluster-1. Чтобы увидеть прокси cluster-2, команду
+  запускают с KUBECONFIG кластера cluster-2.
+
+ШАГ 1. Генерируем общий root CA и промежуточные CA
+
+    mkdir -p ~/mc-certs
+    make -C ~/mc-certs -f ~/istio-1.25.2/tools/certs/Makefile.selfsigned.mk root-ca
+    make -C ~/mc-certs -f ~/istio-1.25.2/tools/certs/Makefile.selfsigned.mk cluster1-cacerts
+    make -C ~/mc-certs -f ~/istio-1.25.2/tools/certs/Makefile.selfsigned.mk cluster2-cacerts
+  ЗАЧЕМ: один root CA и два разных intermediate CA: сертификаты подов каждого кластера
+  будут выпущены своим intermediate, но обе цепочки сходятся к общему root. Такой общий
+  корень и делает возможным mTLS между кластерами.
+  ВЫ УВИДИТЕ: make печатает "generating ..." и "done"; файлы появятся в ~/mc-certs.
+
+    ls ~/mc-certs/cluster1 ~/mc-certs/cluster2
+    openssl x509 -in ~/mc-certs/root-cert.pem -noout -subject
+  ВЫ УВИДИТЕ: в каждом каталоге ca-cert.pem, ca-key.pem, root-cert.pem, cert-chain.pem;
+  subject=O = Istio, CN = Root CA.
+
+ШАГ 2. Кладём secret cacerts в оба кластера
+
+    k1 create secret generic cacerts -n istio-system \
+      --from-file=ca-cert.pem=$HOME/mc-certs/cluster1/ca-cert.pem \
+      --from-file=ca-key.pem=$HOME/mc-certs/cluster1/ca-key.pem \
+      --from-file=root-cert.pem=$HOME/mc-certs/cluster1/root-cert.pem \
+      --from-file=cert-chain.pem=$HOME/mc-certs/cluster1/cert-chain.pem
+    k2 create namespace istio-system
+    k2 create secret generic cacerts -n istio-system \
+      --from-file=ca-cert.pem=$HOME/mc-certs/cluster2/ca-cert.pem \
+      --from-file=ca-key.pem=$HOME/mc-certs/cluster2/ca-key.pem \
+      --from-file=root-cert.pem=$HOME/mc-certs/cluster2/root-cert.pem \
+      --from-file=cert-chain.pem=$HOME/mc-certs/cluster2/cert-chain.pem
+  ЗАЧЕМ: istiod монтирует secret cacerts в /etc/cacerts и берёт CA оттуда. Имена ключей
+  в secret должны быть ровно ca-cert.pem, ca-key.pem, root-cert.pem и cert-chain.pem.
+  ВЫ УВИДИТЕ: secret/cacerts created в обоих кластерах; namespace istio-system создан
+  на cluster-2.
+
+ШАГ 3. Переводим cluster-1 в мультикластерный режим
+
+    helm --kubeconfig "$KUBECONFIG_CLUSTER1" upgrade istiod \
+      ~/istio-1.25.2/manifests/charts/istio-control/istio-discovery \
+      -n istio-system --reuse-values \
+      --set global.meshID=mesh1 \
+      --set global.multiCluster.clusterName=cluster1 \
+      --set global.network=network1 \
+      --wait
+  ЗАЧЕМ: задаём общие meshID, имя кластера и network. Флаг --reuse-values сохраняет
+  ревизию 1-25 и access-логи из baseline. externalIstiod в primary-primary не нужен.
+  ВЫ УВИДИТЕ: "STATUS: deployed", "REVISION: 2".
+
+    ISTIOD=$(k1 get deploy -n istio-system -l app=istiod \
+      -o jsonpath='{.items[0].metadata.name}')
+    echo "$ISTIOD"
+    k1 rollout restart deployment/"$ISTIOD" -n istio-system
+    k1 rollout status deployment/"$ISTIOD" -n istio-system --timeout=180s
+  ЗАЧЕМ: перезапуск гарантирует, что istiod прочитает новый secret cacerts. Без
+  перезапуска он может продолжать подписывать сертификаты старым CA.
+
+    k1 get configmap istio-ca-root-cert -n bookinfo \
+      -o jsonpath='{.data.root-cert\.pem}' | openssl x509 -noout -subject
+  ВЫ УВИДИТЕ: subject=O = Istio, CN = Root CA — это новый общий корень, а не старый CA.
+  Если вывод ещё старый, подождите несколько секунд и повторите: istiod обновляет
+  ConfigMap после старта.
+
+    k1 rollout restart deployment -n bookinfo
+    k1 rollout restart deployment/istio-ingressgateway -n istio-system
+    k1 wait --for=condition=Ready pods --all -n bookinfo --timeout=300s
+    k1 rollout status deployment/istio-ingressgateway -n istio-system --timeout=180s
+  ЗАЧЕМ: после смены CA перезапускаем нагрузки cluster-1, чтобы они получили новые
+  сертификаты и новый корневой сертификат. Иначе часть подов останется со старым CA.
+  ВЫ УВИДИТЕ: поды bookinfo снова READY 2/2, gateway в Running.
+
+ШАГ 4. Ставим Istio как primary на cluster-2
+
+    KUBECONFIG="$KUBECONFIG_CLUSTER2" istioctl install -y \
+      --set profile=minimal \
+      --set revision=1-25 \
+      --set values.global.meshID=mesh1 \
+      --set values.global.multiCluster.clusterName=cluster2 \
+      --set values.global.network=network1 \
+      --set meshConfig.accessLogFile=/dev/stdout \
+      --set meshConfig.accessLogEncoding=JSON
+  ЗАЧЕМ: второй полноценный control plane. profile=minimal ставит только istiod, без
+  ingress/egress gateway: в этой работе cluster-2 не принимает внешний трафик. meshID,
+  clusterName и network должны совпадать с cluster-1, иначе это будет другой mesh.
+  Access-логи включаем, чтобы в шаге 9 увидеть запросы к reviews cluster-2.
+  ВЫ УВИДИТЕ: "Installation complete".
+
+    k2 wait --for=condition=Ready pods --all -n istio-system --timeout=300s
+    k2 get pods -n istio-system
+  ВЫ УВИДИТЕ: istiod-1-25-... 1/1 Running — собственный control plane cluster-2.
+
+ШАГ 5. Обмениваемся remote secrets
+
+    KUBECONFIG="$KUBECONFIG_CLUSTER2" istioctl create-remote-secret --name=cluster2 | \
+      k1 apply -f -
+    KUBECONFIG="$KUBECONFIG_CLUSTER1" istioctl create-remote-secret --name=cluster1 | \
+      k2 apply -f -
+  ЗАЧЕМ: в primary-primary каждый istiod должен читать API второго кластера. Секрет
+  cluster2 даёт istiod cluster-1 доступ к API cluster-2, и наоборот. Без одного из
+  направлений discovery будет односторонним.
+  ВЫ УВИДИТЕ: secret/istio-remote-secret-cluster2 created и
+  secret/istio-remote-secret-cluster1 created.
+
+    istioctl remote-clusters
+    KUBECONFIG="$KUBECONFIG_CLUSTER2" istioctl remote-clusters
+  ЗАЧЕМ: каждый istiod должен видеть оба кластера. Это разные выводы: первый — с точки
+  зрения istiod cluster-1, второй — с точки зрения istiod cluster-2.
+  ВЫ УВИДИТЕ: в обоих выводах cluster1 и cluster2 в статусе synced.
+
+ШАГ 6. Ставим east-west gateway на cluster-1 для работы 6.2
+
+    helm --kubeconfig "$KUBECONFIG_CLUSTER1" install istio-eastwestgateway \
+      ~/istio-1.25.2/manifests/charts/gateway \
+      -n istio-system --skip-schema-validation \
+      --set name=istio-eastwestgateway \
+      --set revision=1-25 \
+      --set networkGateway=network1 --wait
+  ЗАЧЕМ: для primary-primary на одной сети этот шлюз не обязателен. Он оставлен на
+  cluster-1, потому что работа 6.2 подключает ВМ через east-west gateway к istiod.
+  Параметр networkGateway открывает порты 15021, 15443, 15012, 15017 и даёт метку
+  istio=eastwestgateway.
+  ВЫ УВИДИТЕ: "STATUS: deployed".
+
+    k1 get pods -n istio-system -l istio=eastwestgateway
+    k1 get svc -n istio-system istio-eastwestgateway
+  ВЫ УВИДИТЕ: под 1/1 Running; у сервиса EXTERNAL-IP из пула MetalLB.
+
+    sed -e 's#istiod.istio-system.svc.cluster.local#istiod-1-25.istio-system.svc.cluster.local#g' \
+        -e 's/name: istiod-vs/name: istiod-vs-1-25/' \
+      ~/istio-1.25.2/samples/multicluster/expose-istiod.yaml | \
+      k1 apply -n istio-system -f -
+  ЗАЧЕМ: Gateway на портах 15012 и 15017 и VirtualService, который по SNI разводит
+  трафик на pod istiod-1-25. В дистрибутиве 1.25.2 нет шаблона expose-istiod-rev,
+  поэтому подставляем ревизию через sed.
+  ВЫ УВИДИТЕ: gateway/istiod-gateway created, virtualservice/istiod-vs-1-25 created.
+
+ШАГ 7. Разворачиваем bookinfo в cluster-2
+
+    k2 create namespace bookinfo
+    k2 label namespace bookinfo istio.io/rev=1-25
+    k2 apply -f ~/istio-1.25.2/samples/bookinfo/platform/kube/bookinfo.yaml -n bookinfo
+    k2 wait --for=condition=Ready pods --all -n bookinfo --timeout=180s
+  ЗАЧЕМ: второй экземпляр приложения с теми же именами сервисов. Sidecar'ы вставит
+  istiod cluster-2 по метке ревизии.
+  ВЫ УВИДИТЕ: у каждого пода READY 2/2.
+
+    k1 get configmap istio-ca-root-cert -n bookinfo \
+      -o jsonpath='{.data.root-cert\.pem}' > ~/mc-certs/root1.pem
+    k2 get configmap istio-ca-root-cert -n bookinfo \
+      -o jsonpath='{.data.root-cert\.pem}' > ~/mc-certs/root2.pem
+    diff ~/mc-certs/root1.pem ~/mc-certs/root2.pem && echo "root same"
+  ЗАЧЕМ: убедиться, что оба control plane используют один и тот же корень. Без этого
+  mTLS между кластерами не сработает в STRICT, даже если сегодня трафик проходит.
+  ВЫ УВИДЕТЕ: root same.
+
+ШАГ 8. Проверяем сквозной service discovery
+
+    POD=$(k1 get pod -n bookinfo -l app=productpage -o jsonpath='{.items[0].metadata.name}')
+    istioctl proxy-config endpoints "$POD" -n bookinfo \
+      --cluster "outbound|9080||reviews.bookinfo.svc.cluster.local" | grep -c 9080
+  ЗАЧЕМ: sidecar productpage в cluster-1 должен получить endpoints reviews из обоих
+  кластеров. В bookinfo три версии reviews, то есть по три пода с каждой стороны.
+  ВЫ УВИДИТЕ: число 6.
+
+    POD2=$(k2 get pod -n bookinfo -l app=productpage -o jsonpath='{.items[0].metadata.name}')
+    KUBECONFIG="$KUBECONFIG_CLUSTER2" istioctl proxy-config endpoints "$POD2" -n bookinfo \
+      --cluster "outbound|9080||reviews.bookinfo.svc.cluster.local" | grep -c 9080
+  ВЫ УВИДЕТЕ: тоже 6 — discovery работает в обе стороны.
+
+    istioctl proxy-status | head -5
+    KUBECONFIG="$KUBECONFIG_CLUSTER2" istioctl proxy-status | head -5
+  ЗАЧЕМ: увидеть, что прокси каждого кластера обслуживает свой istiod.
+  ВЫ УВИДИТЕ: в первом выводе только поды cluster-1, во втором — только поды cluster-2.
+  Это ожидаемое отличие от primary-remote.
+
+ШАГ 9. Проверяем трафик через границу кластеров
+
+    for i in $(seq 1 20); do curl -s -o /dev/null "http://$INGRESS_HOST/productpage"; done
+  ЗАЧЕМ: productpage в cluster-1 вызывает reviews, и часть вызовов должна уйти на
+  поды reviews в cluster-2: балансировка идёт по всем шести endpoints.
+  ВЫ УВИДИТЕ: команда отработает без вывода за несколько секунд.
+
+    k2 logs -n bookinfo -l app=reviews -c istio-proxy --tail=50 |
+      grep -c '"path":"/reviews'
+  ВЫ УВИДЕТЕ: число больше нуля. Если 0 — см. "ЕСЛИ ЧТО-ТО ПОШЛО НЕ ТАК".
+
+ПРОВЕРКА РЕЗУЛЬТАТА
+  Проверки сразу:
+    istioctl remote-clusters
+    KUBECONFIG="$KUBECONFIG_CLUSTER2" istioctl remote-clusters
+    POD=$(k1 get pod -n bookinfo -l app=productpage -o jsonpath='{.items[0].metadata.name}')
+    istioctl proxy-config endpoints "$POD" -n bookinfo \
+      --cluster "outbound|9080||reviews.bookinfo.svc.cluster.local" | grep -c 9080
+    curl -s -o /dev/null -w "%{http_code}\n" "http://$INGRESS_HOST/productpage"
+  ВЫ УВИДИТЕ: оба istiod показывают synced для обоих кластеров, 6 endpoints, HTTP 200;
+  корневые сертификаты в bookinfo совпадают (root same из шага 7).
+
+ЕСЛИ ЧТО-ТО ПОШЛО НЕ ТАК
+
+ПРОБЛЕМА: в istioctl remote-clusters удалённый кластер отсутствует или не synced
+ПРИЧИНА: не создан или не применён remote secret в нужную сторону; istiod не может
+достучаться до API-сервера другого кластера.
+ЧТО ДЕЛАТЬ:
+  1. Проверить секреты: k1 get secret -n istio-system -l istio/multiCluster=true и
+     k2 get secret -n istio-system -l istio/multiCluster=true.
+  2. Посмотреть логи: k1 logs -n istio-system -l app=istiod | grep -i cluster2 и
+     k2 logs -n istio-system -l app=istiod | grep -i cluster1.
+  3. Повторить ШАГ 5 и проверить оба вывода remote-clusters.
+
+ПРОБЛЕМА: endpoints reviews содержат 3 адреса вместо 6
+ПРИЧИНА: один из istiod не видит API другого кластера либо второй экземпляр bookinfo не
+поднялся.
+ЧТО ДЕЛАТЬ:
+  1. Проверить поды: k1 get pods -n bookinfo и k2 get pods -n bookinfo.
+  2. Проверить связь control plane: обе команды remote-clusters.
+  3. Посмотреть remote secrets и логи istiod, как в предыдущей проблеме.
+
+ПРОБЛЕМА: прокси cluster-2 не видны в istioctl proxy-status на cluster-1
+ПРИЧИНА: так и должно быть в primary-primary: прокси cluster-2 подключены к istiod
+cluster-2, а не к cluster-1.
+ЧТО ДЕЛАТЬ:
+  1. Запустить с kubeconfig второго кластера:
+     KUBECONFIG="$KUBECONFIG_CLUSTER2" istioctl proxy-status.
+  2. Сквозной discovery проверять по endpoints (ШАГ 8), а не по proxy-status.
+
+ПРОБЛЕМА: endpoints 6, но запросы в cluster-2 висят или дают timeout
+ПРИЧИНА: Calico каждого кластера знает только свои pod-блоки; маршрутов между
+pod-сетями cluster-1 и cluster-2 нет.
+ЧТО ДЕЛАТЬ:
+  1. Определить блоки: k1 get pods -n bookinfo -o wide и k2 get pods -n bookinfo -o wide.
+  2. На узлах каждого кластера добавить маршруты к блокам другого кластера через
+     IP узла-владельца, как в setup-guide §8.2a, например:
+       sudo ip route replace 10.233.71.0/26 via 10.0.2.16
+       sudo ip route replace 10.233.94.192/26 via 10.0.2.15
+  3. Повторить 20 запросов и проверить access-логи reviews в cluster-2.
+
+ПРОБЛЕМА: в STRICT mTLS запросы между кластерами отклоняются
+ПРИЧИНА: кластеры используют разные корни доверия; сертификат соседнего кластера не
+проходит проверку. В PERMISSIVE возможны отдельные ошибки проверки при mTLS, а в STRICT
+межкластерный трафик отклоняется гарантированно.
+ЧТО ДЕЛАТЬ:
+  1. Сравнить корни в обоих кластерах:
+     k1 get configmap istio-ca-root-cert -n bookinfo -o jsonpath='{.data.root-cert\.pem}'
+     и такую же команду для k2; содержимое должно совпадать.
+  2. Проверить ключи secret cacerts в обоих кластерах: ca-cert.pem, ca-key.pem,
+     root-cert.pem, cert-chain.pem.
+  3. Перезапустить istiod после создания secret, затем bookinfo и ingressgateway;
+     убедиться, что новые pod'ы имеют READY 2/2.
+
+ПРОБЛЕМА: под istiod на cluster-2 в ImagePullBackOff или Pending
+ПРИЧИНА: на узлах cluster-2 нет образов istio/pilot и istio/proxyv2, а интернета для
+загрузки нет.
+ЧТО ДЕЛАТЬ:
+  1. Посмотреть события: k2 describe pod -n istio-system -l app=istiod | tail -20.
+  2. Проверить образы на узлах: ssh master4 "sudo crictl images | grep istio".
+  3. Загрузить образы или повторить установку с доступным registry/mirror.
+
+ДОПОЛНИТЕЛЬНОЕ ЗАДАНИЕ
+  Убедитесь, что discovery зависит от remote secret:
+    k1 delete secret -n istio-system istio-remote-secret-cluster2
+    istioctl remote-clusters
+    POD=$(k1 get pod -n bookinfo -l app=productpage -o jsonpath='{.items[0].metadata.name}')
+    istioctl proxy-config endpoints "$POD" -n bookinfo \
+      --cluster "outbound|9080||reviews.bookinfo.svc.cluster.local" | grep -c 9080
+  ВЫ УВИДИТЕ: cluster2 пропал из remote-clusters, endpoints reviews в cluster-1 стали 3.
+  Поды cluster-2 при этом продолжают работать: у них свой istiod, но cluster-1 больше не
+  получает их endpoints. Верните секрет:
+    KUBECONFIG="$KUBECONFIG_CLUSTER2" istioctl create-remote-secret --name=cluster2 | \
+      k1 apply -f -
+  Убедитесь, что endpoints снова 6.
+
+ВОПРОСЫ ДЛЯ САМОПРОВЕРКИ
+  1. Где живёт istiod в primary-primary и почему здесь не нужны externalIstiod и
+     аннотация topology.istio.io/controlPlaneClusters?
+  2. Зачем общий root CA и почему промежуточные CA для кластеров разные? Что сломается
+     в STRICT mTLS, если у кластеров будут разные root?
+  3. Что содержит remote secret cluster2 в cluster-1 и почему без него discovery становится
+     односторонним?
+  4. Почему proxy-status на cluster-1 не показывает поды cluster-2? Как это проверить?
+  5. Зачем в этой работе east-west gateway, если оба кластера в одной сети и у cluster-2
+     есть свой istiod?
+  6. Что нужно сделать, чтобы добавить третий primary-кластер?
+
+УБОРКА
+  Ничего не удаляем: стенд нужен работе 6.2. На cluster-1 остаются Istio с ревизией
+  1-25, east-west gateway и публикация istiod; на cluster-2 — свой istiod и
+  bookinfo. Полный возврат к baseline выполняется в конце 6.2: там снимается Istio с
+  cluster-2 и запускается reset-istio.sh на cluster-1. После этого каталог ~/mc-certs
+  можно удалить: root-key.pem — приватный ключ учебного CA.
+  Проверить состояние:
+    istioctl remote-clusters
+    k1 get pods -n istio-system
+    k1 get pods -n bookinfo
+    k2 get pods -n istio-system
+    k2 get pods -n bookinfo
+
+ЧТО ДАЛЬШЕ
+  Mesh теперь primary-primary: у каждого кластера свой control plane и общий корень
+  доверия. East-west gateway и публикация istiod на cluster-1 оставлены для 6.2: там
+  внешняя ВМ подключится к cluster-1 и получит конфигурацию через этот gateway.
