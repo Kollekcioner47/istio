@@ -33,9 +33,10 @@
 
   Проверяем, что стенд в baseline:
     k1 get pods -n istio-system
+    k1 get pods -n istio-system -l istio=ingressgateway
     k1 get pods -n bookinfo
     curl -s -o /dev/null -w "%{http_code}\n" "http://$INGRESS_HOST/productpage"
-  ВЫ УВИДИТЕ: istiod-1-25 1/1, аддоны Running, bookinfo 2/2, HTTP 200.
+  ВЫ УВИДИТЕ: istiod-1-25 1/1, аддоны Running, ingress gateway 1/1, bookinfo 2/2, HTTP 200.
 
     bash ~/istio-course/incidents/simulate-8.1.sh --list
   ВЫ УВИДИТЕ: четыре инцидента: ca-rotation, strict-no-sidecar, oom-istio-proxy, istiod-down.
@@ -79,15 +80,20 @@
 
     curl -s -o /dev/null -w "%{http_code}\n" "http://$INGRESS_HOST/productpage"
   ЗАЧЕМ: понять, что видит пользователь.
-  ВЫ УВИДИТЕ: 503: ingress gateway не перезапущен после смены CA и держит старый root CA,
-  поэтому не проходит mTLS к обновлённому productpage. Пользователь видит 503.
+  ВЫ УВИДИТЕ: 503: gateway ещё не перезапущен после смены CA и держит старый root CA,
+  поэтому не проходит mTLS к productpage. Если gateway уже успел обновить сертификат,
+  внешний код может быть 200, но блок отзывов всё равно сломан.
 
-    POD=$(k1 get pod -n bookinfo -l app=productpage -o jsonpath='{.items[0].metadata.name}')
-    k1 exec -n bookinfo "$POD" -c istio-proxy -- \
-      curl -s -o /dev/null -w "%{http_code}\n" http://reviews:9080/reviews/1
+    POD=$(k1 get pod -n bookinfo -l app=productpage --sort-by=.metadata.creationTimestamp -o name | tail -1)
+    POD=${POD#pod/}
+    k1 exec -n bookinfo "$POD" -c productpage -- \
+      python3 -c "import urllib.request as u; print(u.urlopen('http://reviews:9080/reviews/1').status)"
   ЗАЧЕМ: найти границу: страница отдаётся, а вызов productpage → reviews ломается.
-  ВЫ УВИДИТЕ: 000 (curl exit code 56 — reset соединения): TLS-рукопожатие рвётся до
-  HTTP-ответа, в логе istio-proxy — "certificate signed by unknown authority".
+  ВАЖНО: проверять нужно из прикладного контейнера productpage. curl из контейнера
+  istio-proxy идёт мимо перехвата sidecar (UID 1337) и в норме тоже может дать 000 —
+  это не признак поломки mTLS.
+  ВЫ УВИДИТЕ: HTTPError: HTTP Error 503: Service Unavailable: TLS-рукопожатие рвётся,
+  в логе istio-proxy — "certificate signed by unknown authority".
 
     istioctl proxy-status
     k1 get pods -n bookinfo
@@ -116,16 +122,26 @@
     k1 rollout restart deployment -n istio-system istio-ingressgateway
     k1 rollout status deployment -n istio-system istio-ingressgateway --timeout=180s
     k1 rollout restart deployment -n bookinfo
-    k1 wait --for=condition=Ready pods --all -n bookinfo --timeout=180s
-  ЗАЧЕМ: перезапуск перевыпускает сертификаты всем подам от текущего CA; gateway тоже
-  нужно перезапустить — он держит собственный сертификат и без этого остаётся на старом CA.
+    for d in $(k1 get deployment -n bookinfo -o name); do
+      k1 rollout status -n bookinfo "$d" --timeout=180s
+    done
+  ЗАЧЕМ: перезапуск перевыпускает сертификаты всем подам от текущего CA; gateway
+  перезапускаем для гарантированного обновления его сертификата и проверки rollout.
   ВЫ УВИДИТЕ: поды пересоздаются и переходят в 2/2 Running.
 
-    POD=$(k1 get pod -n bookinfo -l app=productpage -o jsonpath='{.items[0].metadata.name}')
-    k1 exec -n bookinfo "$POD" -c istio-proxy -- \
-      curl -s -o /dev/null -w "%{http_code}\n" http://reviews:9080/reviews/1
+    POD=$(k1 get pod -n bookinfo -l app=productpage --sort-by=.metadata.creationTimestamp -o name | tail -1)
+    POD=${POD#pod/}
+    for i in $(seq 1 30); do
+      CODE=$(k1 exec -n bookinfo "$POD" -c productpage -- \
+        python3 -c "import urllib.request as u; print(u.urlopen('http://reviews:9080/reviews/1').status)" \
+        2>/dev/null || true)
+      [ "$CODE" = "200" ] && break
+      sleep 2
+    done
+    echo "$CODE"
   ЗАЧЕМ: проверить ту же границу, которая ломалась.
-  ВЫ УВИДИТЕ: 200.
+  ВЫ УВИДИТЕ: 200. Сразу после рестарта возможен кратковременный 000: EndpointSlice и
+  корневой сертификат обновляются не мгновенно, поэтому проверка повторяется до 60 секунд.
 
     bash ~/istio-course/incidents/simulate-8.1.sh --revert --incident 1
   ЗАЧЕМ: подтвердить, что инцидент снят, и подчистить возможные остатки.
@@ -177,10 +193,11 @@
   ВЫ УВИДИТЕ: под legacy-client в статусе 2/2 Running.
 
     LEGACY=$(k1 get pod -n bookinfo -l app=legacy-client -o jsonpath='{.items[0].metadata.name}')
-    k1 exec -n bookinfo "$LEGACY" -c istio-proxy -- \
-      curl -s -o /dev/null -w "%{http_code}\n" http://reviews:9080/reviews/1
-  ЗАЧЕМ: проверить исходную жалобу изнутри пода.
-  ВЫ УВИДИТЕ: 200.
+    k1 exec -n bookinfo "$LEGACY" -c client -- \
+      wget -q -O- http://reviews:9080/reviews/1 | head -5
+  ЗАЧЕМ: проверить исходную жалобу из прикладного контейнера; трафик теперь
+  перехватывается sidecar и идёт по mTLS.
+  ВЫ УВИДИТЕ: HTML-ответ от reviews (HTTP 200), без connection reset.
 
     k1 delete pod -n bookinfo mesh-client --ignore-not-found
     bash ~/istio-course/incidents/simulate-8.1.sh --revert --incident 2
