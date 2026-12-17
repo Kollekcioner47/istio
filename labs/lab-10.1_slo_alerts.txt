@@ -1,0 +1,420 @@
+Лабораторная работа 10.1: SLO, алерты и разбор деградации
+
+КУРС:          Istio для эксплуатации
+МОДУЛЬ:        10. SLO, алерты и разбор деградации
+РАБОТА:        10.1
+ДЛИТЕЛЬНОСТЬ:  90 минут
+СЛОЖНОСТЬ:     medium
+ТИП:           individual
+СОСТОЯНИЕ ДО:  Istio 1.25.2 (Helm, ревизия 1-25), bookinfo в mesh, Prometheus,
+               Grafana, Kiali и Jaeger после 2.1; сеть здорова
+СОСТОЯНИЕ ПОСЛЕ: Prometheus считает SLI и отправляет алерты в Alertmanager; тестовые
+               инциденты откачены, productpage отвечает 200; файлы ~/slo-rules.yml
+               и ~/slo-postmortem.md сохранены
+СЛЕДУЮЩАЯ:     final_case.txt
+
+ЦЕЛИ РАБОТЫ
+  - Определить SLI/SLO для productpage и перевести их в PromQL.
+  - Настроить recording/alerting rules, Alertmanager и маршрутизацию уведомлений.
+  - Увидеть срабатывание алертов на 503 и задержку, найти причину и вернуть стенд.
+
+ЧТО МЫ СДЕЛАЕМ
+  Возьмём productpage как пользовательский сервис и определим для него доступность
+  и задержку. Добавим в Prometheus правила SLI и алерты, поднимем Alertmanager и
+  свяжем его с Prometheus. Затем сымитируем падение productpage и задержку ratings:
+  алерт должен сработать, а мы разберём его по сигналам и вернём стенд.
+
+ЧТО ПОНАДОБИТСЯ
+  - Istio baseline, bookinfo 2/2 и аддоны Prometheus/Grafana/Kiali/Jaeger из 2.1.
+  - `jq`, `curl`, `istioctl` в PATH; загруженный `env.sh`.
+  - Образ `prom/alertmanager:v0.27.0` на узлах cluster-1 или доступ в интернет.
+  - Права на изменение ConfigMap `prometheus` в istio-system.
+
+ПРОВЕРКА СТЕНДА
+  Открываем терминал на admin и загружаем окружение:
+    ssh engineer@10.0.2.5
+    source ~/istio-course/scripts/env.sh
+
+    k1 get pods -n istio-system
+    k1 get pods -n bookinfo
+    curl -s -o /dev/null -w "%{http_code}\n" "http://$INGRESS_HOST/productpage"
+  ВЫ УВИДИТЕ: Prometheus, Grafana, Kiali и Jaeger в Running; поды bookinfo 2/2; HTTP 200.
+
+    k1 get pods -n istio-system -l app=alertmanager
+    k1 get configmap prometheus -n istio-system -o jsonpath='{.data.alerts}'; echo
+  ВЫ УВИДИТЕ: Alertmanager ещё нет, в alerts — `{}`. Это исходное состояние.
+  Если здесь уже есть правила или Alertmanager, сначала верните аддон Prometheus
+  из ~/istio-1.25.2/samples/addons/prometheus.yaml и удалите старый Alertmanager.
+
+ТЕОРИЯ ЗА 5 МИНУТ
+  SLI — это измеряемый показатель, SLO — его цель, SLA — обязательство перед
+  клиентом. Для productpage возьмём два SLI: долю успешных запросов (не 5xx) и
+  p95 задержки. SLO для лаборатории: 99,5% успешных и p95 ниже 300 мс на окне 2 минуты.
+  В production окна и error budget считают на 30 дней.
+
+  Error budget — допустимая доля ошибок. Для 99,5% за 30 дней это 0,5% времени,
+  то есть 216 минут. Если бюджет потрачен, релизы замораживают, пока он не
+  восстановится. Burn rate — скорость расхода: ошибка 2% при SLO 99,5% — это 4x.
+
+  Важная деталь: когда подов productpage нет, серверной стороны (reporter=destination)
+  уже нет, а 503 видит ingress gateway. Поэтому SLO пользовательского входа
+  считаем по метрикам шлюза: reporter="source", source_workload="istio-ingressgateway",
+  destination_service_name="productpage".
+
+  Alertmanager — это не хранилище метрик, а маршрутизатор уведомлений. Prometheus
+  вычисляет правило, Alertmanager группирует, повторяет, отправляет и умеет молчать.
+  Алерт без playbook и владельца — шум; симптомный алерт (пользователь видит 5xx
+  или задержку) важнее алерта на причину (упал один под).
+
+ШАГ 1. Снимаем baseline и смотрим метрики
+
+    for i in $(seq 1 20); do curl -s -o /dev/null "http://$INGRESS_HOST/productpage"; done
+  ЗАЧЕМ: Prometheus скрейпит прокси раз в 15 секунд; без трафика графики пустые.
+  ВЫ УВИДЕТЕ: команда без вывода.
+
+  В отдельном терминале админа откройте Prometheus:
+    istioctl dashboard prometheus --address 0.0.0.0 --browser=false
+  В браузере откройте http://10.0.2.5:9090. В Graph выполните:
+
+    sum(rate(istio_requests_total{reporter="source",source_workload="istio-ingressgateway",
+      destination_service_name="productpage",response_code=~"5.."}[2m]))
+    /
+    sum(rate(istio_requests_total{reporter="source",source_workload="istio-ingressgateway",
+      destination_service_name="productpage"}[2m]))
+
+    histogram_quantile(0.95, sum by (le) (rate(
+      istio_request_duration_milliseconds_bucket{reporter="source",
+      source_workload="istio-ingressgateway",
+      destination_service_name="productpage"}[2m])))
+  ВЫ УВИДЕТЕ: запросы > 0; доля 5xx — 0 или No data; p95 < 300 (в мс).
+  Если запросы пустые, увеличьте трафик и подождите один scrape-интервал.
+
+ШАГ 2. Добавляем recording и alerting rules
+
+    cat > ~/slo-rules.yml <<'EOF'
+groups:
+- name: istio-slo
+  rules:
+  - record: slo:productpage:requests_2m
+    expr: |
+      sum(rate(istio_requests_total{
+        reporter="source",
+        source_workload="istio-ingressgateway",
+        destination_service_name="productpage"
+      }[2m]))
+  - record: slo:productpage:error_ratio_2m
+    expr: |
+      sum(rate(istio_requests_total{
+        reporter="source",
+        source_workload="istio-ingressgateway",
+        destination_service_name="productpage",
+        response_code=~"5.."
+      }[2m]))
+      /
+      sum(rate(istio_requests_total{
+        reporter="source",
+        source_workload="istio-ingressgateway",
+        destination_service_name="productpage"
+      }[2m]))
+  - record: slo:productpage:latency_p95_2m
+    expr: |
+      histogram_quantile(0.95, sum by (le) (rate(
+        istio_request_duration_milliseconds_bucket{
+          reporter="source",
+          source_workload="istio-ingressgateway",
+          destination_service_name="productpage"
+        }[2m])))
+  - alert: ProductpageAvailabilitySLO
+    expr: slo:productpage:error_ratio_2m > 0.005
+          and slo:productpage:requests_2m > 0
+    for: 1m
+    labels:
+      severity: warning
+      service: productpage
+    annotations:
+      summary: "productpage: доступность ниже SLO"
+      description: "Error ratio {{ $value }} выше 0.005 на окне 2m."
+  - alert: ProductpageLatencySLO
+    expr: slo:productpage:latency_p95_2m > 300
+          and slo:productpage:requests_2m > 0
+    for: 1m
+    labels:
+      severity: warning
+      service: productpage
+    annotations:
+      summary: "productpage: p95 выше SLO"
+      description: "p95 latency {{ $value }} ms выше 300 ms."
+EOF
+  ЗАЧЕМ: recording rules считают SLI один раз, alerting rules ссылаются на них.
+  Окно 2m и for 1m нужны для лаборатории; в production окна длиннее.
+  ВЫ УВИДЕТЕ: файл создан; ошибок нет.
+
+    k1 get configmap prometheus -n istio-system -o json \
+      | jq --rawfile rules "$HOME/slo-rules.yml" '.data.alerts = $rules' \
+      | k1 replace -f -
+  ЗАЧЕМ: Prometheus из аддона читает файл /etc/config/alerts из ConfigMap prometheus.
+  ВЫ УВИДЕТЕ: configmap/prometheus replaced.
+
+    k1 get configmap prometheus -n istio-system \
+      -o jsonpath='{.data.alerts}' | head -5
+  ВЫ УВИДЕТЕ: строки `groups:`, `- name: istio-slo` и description ниже.
+  Если там `{}` или старая версия, проверьте команду jq и повторите замену.
+
+ШАГ 3. Поднимаем Alertmanager и связываем его с Prometheus
+
+    cat > ~/slo-alertmanager.yaml <<'EOF'
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: alertmanager
+  namespace: istio-system
+data:
+  alertmanager.yml: |
+    global:
+      resolve_timeout: 1m
+    route:
+      group_by: ['alertname']
+      group_wait: 5s
+      group_interval: 30s
+      repeat_interval: 1h
+      receiver: default
+    receivers:
+    - name: default
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: alertmanager
+  namespace: istio-system
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: alertmanager
+  template:
+    metadata:
+      labels:
+        app: alertmanager
+    spec:
+      containers:
+      - name: alertmanager
+        image: prom/alertmanager:v0.27.0
+        imagePullPolicy: IfNotPresent
+        args:
+        - --config.file=/etc/alertmanager/alertmanager.yml
+        - --storage.path=/alertmanager
+        ports:
+        - name: http
+          containerPort: 9093
+        volumeMounts:
+        - name: config
+          mountPath: /etc/alertmanager
+        - name: storage
+          mountPath: /alertmanager
+      volumes:
+      - name: config
+        configMap:
+          name: alertmanager
+      - name: storage
+        emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: alertmanager
+  namespace: istio-system
+spec:
+  selector:
+    app: alertmanager
+  ports:
+  - name: http
+    port: 9093
+    targetPort: 9093
+EOF
+    k1 apply -f ~/slo-alertmanager.yaml
+    k1 rollout status deployment/alertmanager -n istio-system --timeout=180s
+  ЗАЧЕМ: Alertmanager принимает алерты, группирует и показывает их в UI; receiver
+  default — учебный «чёрный ящик», внешние уведомления в лабе не нужны.
+  ВЫ УВИДЕТЕ: configmap/alertmanager, deployment.apps/alertmanager и service/alertmanager
+  created.
+
+    cat > ~/alerting-snippet.yml <<'EOF'
+alerting:
+  alertmanagers:
+  - static_configs:
+    - targets:
+      - alertmanager.istio-system.svc:9093
+EOF
+    k1 get configmap prometheus -n istio-system -o json \
+      | jq --rawfile a "$HOME/alerting-snippet.yml" \
+        '.data["prometheus.yml"] |= (if contains("alerting:") then . else . + $a end)' \
+      | k1 replace -f -
+    k1 rollout restart deployment/prometheus -n istio-system
+    k1 rollout status deployment/prometheus -n istio-system --timeout=180s
+  ЗАЧЕМ: Prometheus должен получить адрес Alertmanager; рестарт гарантирует загрузку
+  новых rules и конфигурации.
+  ВЫ УВИДЕТЕ: deployment "prometheus" successfully rolled out.
+
+  Откройте Alertmanager в отдельном терминале:
+    k1 port-forward --address 0.0.0.0 -n istio-system svc/alertmanager 9093:9093
+  В браузере откройте http://10.0.2.5:9093. В Prometheus UI откройте Status →
+  Rules и убедитесь, что группа istio-slo загружена; в Alertmanager пока пусто.
+
+ШАГ 4. Инцидент 1: productpage недоступен
+
+    k1 scale deployment/productpage-v1 -n bookinfo --replicas=0
+    for i in $(seq 1 30); do curl -s -o /dev/null -w "%{http_code}\n" \
+      "http://$INGRESS_HOST/productpage"; sleep 5; done
+  ЗАЧЕМ: так мы получаем 503 на пользовательском входе и трафик для окна 2m.
+  ВЫ УВИДЕТЕ: в выводе 503; через 1–3 минуты в Prometheus UI на вкладке Alerts
+  ProductpageAvailabilitySLO станет firing, а в Alertmanager появится алерт.
+
+  Пока алерт горит, разберитесь:
+    k1 get pods -n bookinfo
+    k1 logs -n istio-system deploy/istio-ingressgateway --tail=20
+  ВЫ УВИДЕТЕ: подов productpage нет; ingress gateway возвращает 503.
+  Зафиксируйте в ~/slo-postmortem.md: симптом, влияние, причина, действие.
+
+    k1 scale deployment/productpage-v1 -n bookinfo --replicas=1
+    k1 rollout status deployment/productpage-v1 -n bookinfo --timeout=180s
+    for i in $(seq 1 20); do curl -s -o /dev/null "http://$INGRESS_HOST/productpage"; done
+  ЗАЧЕМ: вернуть сервис и дать Prometheus новые успешные запросы.
+  ВЫ УВИДЕТЕ: под productpage снова 2/2; curl возвращает 200; через 1–2 минуты
+  алерт перейдёт в resolved.
+
+ШАГ 5. Инцидент 2: задержка на ratings
+
+    k1 apply -f - <<'EOF'
+apiVersion: networking.istio.io/v1
+kind: VirtualService
+metadata:
+  name: ratings-delay
+  namespace: bookinfo
+spec:
+  hosts:
+  - ratings
+  http:
+  - fault:
+      delay:
+        percentage:
+          value: 100
+        fixedDelay: 1s
+    route:
+    - destination:
+        host: ratings
+        port:
+          number: 9080
+EOF
+  ЗАЧЕМ: задержка на ratings увеличивает время ответа productpage, но не ломает его.
+  ВЫ УВИДЕТЕ: virtualservice.networking.istio.io/ratings-delay created.
+
+    for i in $(seq 1 30); do curl -s -o /dev/null -w "%{time_total}\n" \
+      "http://$INGRESS_HOST/productpage"; sleep 5; done
+  ВЫ УВИДЕТЕ: время ответа больше 1 секунды; через 1–3 минуты алерт
+  ProductpageLatencySLO станет firing в Prometheus и появится в Alertmanager.
+  Откройте Jaeger (`istioctl dashboard jaeger --address 0.0.0.0 --browser=false`)
+  и найдите трейс productpage: задержка видна на ребре к ratings.
+
+    k1 delete virtualservice ratings-delay -n bookinfo
+    for i in $(seq 1 20); do curl -s -o /dev/null "http://$INGRESS_HOST/productpage"; done
+  ВЫ УВИДЕТЕ: время ответа вернулось к долям секунды, алерт — в resolved.
+
+ШАГ 6. Считаем error budget и пишем постмортем
+
+    awk 'BEGIN { printf "99.5%% за 30 дней: %.0f минут\n", 30*24*60*0.005 }'
+    awk 'BEGIN { printf "99.9%% за 30 дней: %.1f минут\n", 30*24*60*0.001 }'
+  ЗАЧЕМ: error budget переводит проценты в минуты и делает SLO понятным бизнесу.
+  ВЫ УВИДЕТЕ: 216 минут и 43.2 минуты.
+
+    cat > ~/slo-postmortem.md <<'EOF'
+# Постмортем SLO-инцидентов
+## Инцидент 1. productpage 503
+Симптом / влияние:
+Причина / обнаружение (алерт):
+Действия:
+## Инцидент 2. Задержка productpage
+Симптом / влияние:
+Причина / обнаружение (алерт):
+Действия:
+## Что улучшить
+- 
+EOF
+  ЗАЧЕМ: алерт без разбора и action items не предотвращает повторение.
+  ВЫ УВИДЕТЕ: файл создан; заполните его фактами из шагов 4 и 5.
+
+ПРОВЕРКА РЕЗУЛЬТАТА
+  Проверяем сразу:
+    k1 get pods -n istio-system -l app=alertmanager
+    k1 get configmap prometheus -n istio-system -o jsonpath='{.data.alerts}' | grep -c istio-slo
+    curl -s -o /dev/null -w "%{http_code}\n" "http://$INGRESS_HOST/productpage"
+  ВЫ УВИДЕТЕ: Alertmanager 1/1 Running, группа istio-slo в правилах, HTTP 200.
+  Дополнительно в Prometheus UI нет активных алертов, а в Alertmanager — resolved
+  (или история) двух тестовых алертов.
+
+ЕСЛИ ЧТО-ТО ПОШЛО НЕ ТАК
+
+ПРОБЛЕМА: Prometheus не показывает группу istio-slo или алерты не появляются
+ПРИЧИНА: ConfigMap заменён с ошибкой, Prometheus не перезапустился или запросы
+не попали в метку reporter=source.
+ЧТО ДЕЛАТЬ:
+  1. Проверить: k1 get configmap prometheus -n istio-system -o jsonpath='{.data.alerts}'.
+  2. Проверить логи: k1 logs -n istio-system deploy/prometheus -c prometheus-server | tail.
+  3. Повторить шаг 2 и перезапустить Prometheus; проверить labels в Graph.
+
+ПРОБЛЕМА: Alertmanager пуст, хотя алерт в Prometheus firing
+ПРИЧИНА: в prometheus.yml нет alerting или указан неверный адрес Alertmanager.
+ЧТО ДЕЛАТЬ:
+  1. Проверить: k1 get configmap prometheus -n istio-system \
+     -o jsonpath='{.data.prometheus\.yml}' | grep -A3 alerting:.
+  2. Проверить под: k1 get pods -n istio-system -l app=alertmanager.
+  3. Перезапустить deployment/prometheus и проверить Status → Configuration.
+
+ПРОБЛЕМА: под Alertmanager в ImagePullBackOff
+ПРИЧИНА: на узлах нет образа prom/alertmanager:v0.27.0 и нет интернета.
+ЧТО ДЕЛАТЬ:
+  1. Посмотреть события: k1 describe pod -n istio-system -l app=alertmanager.
+  2. Загрузить образ на узлы или указать доступный registry/mirror.
+  3. Повторить шаг 3.
+
+ПРОБЛЕМА: алерт не гаснет после восстановления
+ПРИЧИНА: окно 2m ещё содержит ошибки, а for/Alertmanager ждут следующих вычислений.
+ЧТО ДЕЛАТЬ:
+  1. Убедиться, что productpage 2/2 и ratings-delay удалён.
+  2. Подождать 2–3 минуты и сгенерировать успешные запросы.
+  3. Проверить в Prometheus UI, что error ratio снова < 0.005.
+
+ПРОБЛЕМА: `jq: command not found`
+ПРИЧИНА: пакет jq не установлен на admin.
+ЧТО ДЕЛАТЬ:
+  1. Установить: sudo apt-get update && sudo apt-get install -y jq.
+  2. Повторить замену ConfigMap из шага 2 или 3.
+
+ДОПОЛНИТЕЛЬНОЕ ЗАДАНИЕ
+  В Alertmanager UI создайте silence для alertname="ProductpageLatencySLO" на 30 минут,
+  снова примените ratings-delay и убедитесь, что алерт есть в Prometheus, но не
+  показывается активным в Alertmanager. Удалите silence и ratings-delay.
+  Объясните, чем silence отличается от удаления правила и почему для дежурного
+  важен runbook.
+
+ВОПРОСЫ ДЛЯ САМОПРОВЕРКИ
+  1. Почему для доступности productpage на входе взят reporter="source", а не destination?
+  2. Чему равен error budget для SLO 99,9% за 30 дней и зачем его считают заранее?
+  3. Что такое burn rate и почему алерт на каждую 5xx — плохая идея?
+  4. Зачем нужны recording rules и `for` в alerting rule?
+  5. Чем Alertmanager silence отличается от удаления правила в Prometheus?
+  6. Чем симптомный алерт отличается от алерта на причину?
+
+УБОРКА
+  Убедитесь, что тестовые изменения откачены:
+    k1 get deployment productpage-v1 -n bookinfo
+    k1 get virtualservice -n bookinfo
+    curl -s -o /dev/null -w "%{http_code}\n" "http://$INGRESS_HOST/productpage"
+  ВЫ УВИДЕТЕ: productpage 1/1, ratings-delay отсутствует, HTTP 200.
+  Alertmanager и SLO-правила оставляем: они пригодятся для итогового кейса.
+  Файлы ~/slo-rules.yml и ~/slo-postmortem.md сохраните. Закройте port-forward'ы
+  Prometheus и Alertmanager.
+
+ЧТО ДАЛЬШЕ
+  Теперь у нас есть не только метрики, но и договорённость об уровне сервиса:
+  SLI, SLO, error budget, правила алертов и разбор инцидентов. В итоговом кейсе
+  эти же сигналы помогают быстрее отличить симптом от причины.
