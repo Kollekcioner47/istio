@@ -87,13 +87,13 @@
     POD=$(k1 get pod -n bookinfo -l app=productpage --sort-by=.metadata.creationTimestamp -o name | tail -1)
     POD=${POD#pod/}
     k1 exec -n bookinfo "$POD" -c productpage -- \
-      python3 -c "import urllib.request as u; print(u.urlopen('http://reviews:9080/reviews/1').status)"
+      python3 -c "import requests as r;print(r.get('http://reviews:9080/reviews/1',timeout=5).status_code)"
   ЗАЧЕМ: найти границу: страница отдаётся, а вызов productpage → reviews ломается.
   ВАЖНО: проверять нужно из прикладного контейнера productpage. curl из контейнера
   istio-proxy идёт мимо перехвата sidecar (UID 1337) и в норме тоже может дать 000 —
   это не признак поломки mTLS.
-  ВЫ УВИДИТЕ: HTTPError: HTTP Error 503: Service Unavailable: TLS-рукопожатие рвётся,
-  в логе istio-proxy — "certificate signed by unknown authority".
+  ВЫ УВИДИТЕ: 503: TLS-рукопожатие рвётся, в логе istio-proxy —
+  "certificate signed by unknown authority".
 
     istioctl proxy-status
     k1 get pods -n bookinfo
@@ -110,7 +110,7 @@
 
     k1 get secret -n istio-system istio-ca-secret \
       -o jsonpath='{.metadata.creationTimestamp}{"\n"}'
-    istioctl proxy-config secret "$POD"
+    istioctl proxy-config secret "$POD" -n bookinfo
   ЗАЧЕМ: первая команда показывает, что CA пересоздан; вторая — что сертификат у пода есть
   и не истёк, значит дело не в сроке действия.
   ВЫ УВИДИТЕ: время создания CA новее, чем AGE подов reviews; VALID CERT true, NOT AFTER в будущем.
@@ -133,7 +133,7 @@
     POD=${POD#pod/}
     for i in $(seq 1 30); do
       CODE=$(k1 exec -n bookinfo "$POD" -c productpage -- \
-        python3 -c "import urllib.request as u; print(u.urlopen('http://reviews:9080/reviews/1').status)" \
+      python3 -c "import requests as r;print(r.get('http://reviews:9080/reviews/1',timeout=5).status_code)" \
         2>/dev/null || true)
       [ "$CODE" = "200" ] && break
       sleep 2

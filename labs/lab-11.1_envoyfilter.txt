@@ -1,0 +1,280 @@
+Лабораторная работа 11.1: EnvoyFilter — HTTP-фильтры, listener и отладка без Wasm
+
+КУРС:          Istio для эксплуатации
+МОДУЛЬ:        11. EnvoyFilter: HTTP- и сетевые фильтры без Wasm
+РАБОТА:        11.1
+ДЛИТЕЛЬНОСТЬ:  90 минут
+СЛОЖНОСТЬ:     hard
+ТИП:           individual
+СОСТОЯНИЕ ДО:  Istio 1.25.2 baseline после 7.1, bookinfo 2/2, EnvoyFilter не установлены
+СОСТОЯНИЕ ПОСЛЕ: тестовые EnvoyFilter удалены, baseline восстановлен, разбор в
+               ~/envoyfilter-notes.md
+СЛЕДУЮЩАЯ:     lab-8.2_incident_blind.txt
+
+ЦЕЛИ РАБОТЫ
+  - Понять место HTTP- и сетевых фильтров в цепочке Envoy и границы EnvoyFilter.
+  - Вставить Lua HTTP-фильтр перед router на inbound productpage и проверить заголовок.
+  - Изменить параметр listener через MERGE и подтвердить его в config_dump.
+  - Научиться отличать «фильтр не применился» от «фильтр отклонён Envoy».
+
+ЧТО МЫ СДЕЛАЕМ
+  Найдём inbound-listener productpage, посмотрим HTTP-цепочку фильтров и вставим
+  свой Lua-фильтр через EnvoyFilter. Затем изменим listener отдельным патчем и
+  проверим его в admin endpoint. В конце удалим объекты и вернём baseline.
+  Используем только штатные фильтры Envoy и Lua; Wasm не используем.
+
+ЧТО ПОНАДОБИТСЯ
+  - Istio baseline и bookinfo 2/2; доступ к admin и kubeconfig cluster-1.
+  - `istioctl`, `curl`, `kubectl`; `jq` пригодится для разбора config_dump.
+  - Понимание, что EnvoyFilter — низкоуровневый патч, а не замена VirtualService.
+
+ПРОВЕРКА СТЕНДА
+    source ~/istio-course/scripts/env.sh
+    k1 get pods -n bookinfo
+    k1 get envoyfilter -A
+    curl -s -o /dev/null -w "%{http_code}\n" "http://$INGRESS_HOST/productpage"
+  ВЫ УВИДЕТЕ: поды bookinfo 2/2, EnvoyFilter отсутствуют, HTTP 200.
+  Если здесь уже есть EnvoyFilter, удалите только свои учебные объекты и повторите
+  проверку; чужие фильтры могут быть частью предыдущих работ.
+
+ТЕОРИЯ ЗА 5 МИНУТ
+  Сетевой стек Envoy идёт по цепочке: listener → network-фильтры → HTTP connection
+  manager → HTTP-фильтры → router. Router должен оставаться последним HTTP-фильтром.
+  EnvoyFilter позволяет точечно вставить, изменить или удалить элемент этой цепочки.
+
+  EnvoyFilter состоит из workloadSelector, configPatches и одного или нескольких
+  патчей. applyTo выбирает слой (HTTP_FILTER, NETWORK_FILTER, LISTENER, FILTER_CHAIN,
+  ROUTE_CONFIGURATION и другие), match сужает listener, filterChain и subFilter,
+  а patch.operation задаёт действие: INSERT_BEFORE, INSERT_AFTER, INSERT_FIRST,
+  MERGE, ADD или REMOVE. Порядок вставки важен: фильтр после router уже не увидит
+  HTTP-поток.
+
+  Ошибка в typed_config обычно приводит к NACK: прокси отвергает конфигурацию и
+  оставляет старую. Поэтому проверяют не только curl, но и proxy-config/config_dump,
+  proxy-status и логи istio-proxy. Имена фильтров и схема typed_config зависят от
+  версии Envoy; после обновления Istio такие объекты проверяют первыми.
+
+ШАГ 1. Смотрим listener и существующую цепочку фильтров
+
+    POD=$(k1 get pod -n bookinfo -l app=productpage -o jsonpath='{.items[0].metadata.name}')
+    echo "$POD"
+    istioctl proxy-config listener "$POD" -n bookinfo | grep 9080
+    istioctl proxy-config listener "$POD" -n bookinfo -o json \
+      | grep -c 'envoy.filters.network.http_connection_manager'
+    istioctl proxy-config listener "$POD" -n bookinfo -o json \
+      | grep -c 'envoy.filters.http.router'
+  ЗАЧЕМ: зафиксировать listener 9080 и увидеть, где живут HTTP-фильтры.
+  ВЫ УВИДЕТЕ: под productpage и строки с портом 9080; фактический inbound listener —
+  `0.0.0.0 15006 ... Addr: *:9080`, а 9080 — виртуальный порт filter chain.
+  Счётчики HCM и router больше нуля. Имя `router` — последний фильтр HTTP-цепочки.
+
+ШАГ 2. Вставляем Lua HTTP-фильтр перед router
+
+    cat > ~/envoyfilter-http.yaml <<'EOF'
+apiVersion: networking.istio.io/v1alpha3
+kind: EnvoyFilter
+metadata:
+  name: lua-productpage
+  namespace: bookinfo
+spec:
+  workloadSelector:
+    labels:
+      app: productpage
+  configPatches:
+  - applyTo: HTTP_FILTER
+    match:
+      context: SIDECAR_INBOUND
+      listener:
+        portNumber: 9080
+        filterChain:
+          filter:
+            name: "envoy.filters.network.http_connection_manager"
+            subFilter:
+              name: "envoy.filters.http.router"
+    patch:
+      operation: INSERT_BEFORE
+      value:
+        name: envoy.lua
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.lua.v3.Lua
+          default_source_code:
+            inline_string: |
+              function envoy_on_response(response_handle)
+                response_handle:headers():add("x-envoyfilter-lab", "lua-before-router")
+              end
+EOF
+    k1 apply -f ~/envoyfilter-http.yaml
+  ЗАЧЕМ: фильтр вставляется в inbound productpage до router и добавляет заголовок ответа.
+  ВЫ УВИДЕТЕ: envoyfilter.networking.istio.io/lua-productpage created.
+
+    istioctl proxy-config listener "$POD" -n bookinfo -o json | grep -c envoy.lua
+    for i in $(seq 1 30); do
+      H=$(curl -s -D - -o /dev/null "http://$INGRESS_HOST/productpage" \
+        | grep -ic x-envoyfilter-lab || true)
+      [ "$H" -gt 0 ] && break
+      sleep 2
+    done
+    curl -s -D - -o /dev/null "http://$INGRESS_HOST/productpage" \
+      | grep -i x-envoyfilter-lab
+  ВЫ УВИДЕТЕ: счётчик фильтра больше нуля; в заголовках ответа
+  `x-envoyfilter-lab: lua-before-router`. Если заголовка нет — не спешите удалять
+  объект: подождите несколько секунд (xDS и соединение gateway обновляются не
+  мгновенно), затем проверьте, не отверг ли Envoy патч.
+
+ШАГ 3. Меняем listener через MERGE
+
+    cat > ~/envoyfilter-listener.yaml <<'EOF'
+apiVersion: networking.istio.io/v1alpha3
+kind: EnvoyFilter
+metadata:
+  name: listener-productpage
+  namespace: bookinfo
+spec:
+  workloadSelector:
+    labels:
+      app: productpage
+  configPatches:
+  - applyTo: LISTENER
+    match:
+      context: SIDECAR_INBOUND
+      listener:
+        portNumber: 15006
+    patch:
+      operation: MERGE
+      value:
+        per_connection_buffer_limit_bytes: 65536
+EOF
+    k1 apply -f ~/envoyfilter-listener.yaml
+    for i in $(seq 1 30); do
+      k1 exec -n bookinfo "$POD" -c istio-proxy -- \
+        curl -s localhost:15000/config_dump \
+        | grep -q per_connection_buffer_limit_bytes && break
+      sleep 2
+    done
+    k1 exec -n bookinfo "$POD" -c istio-proxy -- \
+      curl -s localhost:15000/config_dump \
+      | grep -m1 -A2 per_connection_buffer_limit_bytes
+  ЗАЧЕМ: MERGE меняет поле listener, не переписывая остальную конфигурацию.
+  ВЫ УВИДЕТЕ: в config_dump рядом с `per_connection_buffer_limit_bytes` стоит 65536.
+  Слушатель один и тот же; изменилось только его буферное поле.
+  ВАЖНО: у inbound listener фактический порт 15006; 9080 — виртуальный порт
+  filter chain. Для HTTP_FILTER match используется 9080, для LISTENER — 15006.
+
+ШАГ 4. Смотрим порядок и фиксируем разбор
+
+    istioctl proxy-config listener "$POD" -n bookinfo -o json \
+      | jq -r '.. | objects | select(.typedConfig?.httpFilters? and any(
+          .typedConfig.httpFilters[]?; .name == "envoy.lua"))
+          | .typedConfig.httpFilters[].name' | head -20
+  ЗАЧЕМ: убедиться, что вставленный фильтр стоит до router.
+  ВЫ УВИДЕТЕ: в списке HTTP-фильтров `envoy.lua` идёт перед
+  `envoy.filters.http.router`.
+
+    cat > ~/envoyfilter-notes.md <<'EOF'
+# EnvoyFilter: наблюдения
+
+## listener
+Порт inbound:
+HTTP-фильтры до патча:
+
+## HTTP-фильтр
+Объект:
+Где вставлен:
+Заголовок ответа:
+
+## Listener-патч
+Поле:
+Значение в config_dump:
+
+## Удаление
+Как проверяли, что фильтр исчез:
+EOF
+  ЗАЧЕМ: зафиксировать проверяемые факты, а не только «команда прошла».
+  ВЫ УВИДЕТЕ: файл создан; заполните его по шагам 1–3.
+
+ШАГ 5. Удаляем патчи и проверяем откат
+
+    k1 delete envoyfilter lua-productpage -n bookinfo
+    k1 delete envoyfilter listener-productpage -n bookinfo
+    sleep 10
+    k1 get envoyfilter -A
+    curl -s -D - -o /dev/null "http://$INGRESS_HOST/productpage" \
+      | grep -ci x-envoyfilter-lab
+    curl -s -o /dev/null -w "%{http_code}\n" "http://$INGRESS_HOST/productpage"
+  ВЫ УВИДЕТЕ: `No resources found`, счётчик 0, HTTP 200.
+  Если заголовок остался — ищите другой EnvoyFilter с workloadSelector на productpage
+  или подождите следующий xDS; в норме после удаления объекта фильтр исчезает.
+
+ПРОВЕРКА РЕЗУЛЬТАТА
+    k1 get envoyfilter -A
+    curl -s -o /dev/null -w "%{http_code}\n" "http://$INGRESS_HOST/productpage"
+    cat ~/envoyfilter-notes.md
+  ВЫ УВИДЕТЕ: EnvoyFilter нет, HTTP 200, заполненный разбор с listener, фильтром,
+  полем и проверкой отката.
+
+ЕСЛИ ЧТО-ТО ПОШЛО НЕ ТАК
+
+ПРОБЛЕМА: Lua-фильтра нет в цепочке или заголовка нет
+ПРИЧИНА: не совпал selector, context, portNumber или имя subFilter; либо Envoy
+отверг typed_config.
+ЧТО ДЕЛАТЬ:
+  1. Проверить объект: k1 get envoyfilter -n bookinfo lua-productpage -o yaml.
+  2. Проверить фильтр: istioctl proxy-config listener "$POD" -n bookinfo -o json |
+     grep -c envoy.lua.
+  3. Посмотреть логи: k1 logs -n bookinfo "$POD" -c istio-proxy --tail=50 | grep -i NACK.
+
+ПРОБЛЕМА: proxy-status показывает NOT SYNCED у productpage
+ПРИЧИНА: Envoy отверг конфигурацию; старая конфигурация продолжает работать.
+ЧТО ДЕЛАТЬ:
+  1. Проверить: istioctl proxy-status.
+  2. Найти NACK в логах istio-proxy и исправить имя фильтра или typed_config.
+  3. Удалить проблемный EnvoyFilter и убедиться, что статус стал SYNCED.
+
+ПРОБЛЕМА: в config_dump нет 65536
+ПРИЧИНА: listener-патч не совпал по context/port или Envoy ещё не применил его.
+ЧТО ДЕЛАТЬ:
+  1. Проверить match: portNumber 15006 (фактический listener) и context SIDECAR_INBOUND.
+  2. Подождать 10–15 секунд и повторить config_dump.
+  3. Проверить логи istio-proxy; при ошибке удалить и пересоздать EnvoyFilter.
+
+ПРОБЛЕМА: после удаления EnvoyFilter остался заголовок
+ПРИЧИНА: есть второй объект или патч с тем же эффектом.
+ЧТО ДЕЛАТЬ:
+  1. Проверить: k1 get envoyfilter -A.
+  2. Найти объект по workloadSelector/namespace и удалить только свой.
+  3. Проверить заголовок и HTTP 200.
+
+ПРОБЛЕМА: `config_dump` недоступен через curl внутри пода
+ПРИЧИНА: не тот контейнер или admin endpoint слушает другой порт.
+ЧТО ДЕЛАТЬ:
+  1. Использовать контейнер `-c istio-proxy`.
+  2. Проверить listener admin: `k1 exec ... -- curl -s localhost:15000/help`.
+  3. Для просмотра конфигурации достаточно `istioctl proxy-config listener`.
+
+ДОПОЛНИТЕЛЬНОЕ ЗАДАНИЕ
+  Добавьте второй Lua-фильтр через `INSERT_AFTER` относительно `envoy.lua` (не
+  относительно router) и проверьте, что оба фильтра присутствуют в цепочке.
+  Затем удалите оба объекта и верните baseline. Объясните, почему вставка после
+  `envoy.filters.http.router` — плохая идея.
+
+ВОПРОСЫ ДЛЯ САМОПРОВЕРКИ
+  1. Чем network-фильтр отличается от HTTP-фильтра и где стоит HCM?
+  2. Зачем router должен оставаться последним в HTTP-фильтрах?
+  3. Что делают INSERT_BEFORE, MERGE, ADD и REMOVE и когда применяется каждый?
+  4. Почему один и тот же EnvoyFilter не переносится между версиями Envoy без проверки?
+  5. Как по proxy-status и логам понять, что Envoy отверг патч?
+  6. Почему тестовый EnvoyFilter нужно удалять после проверки и что фиксировать в разборе?
+
+УБОРКА
+    k1 delete envoyfilter lua-productpage listener-productpage -n bookinfo
+    k1 get envoyfilter -A
+    curl -s -o /dev/null -w "%{http_code}\n" "http://$INGRESS_HOST/productpage"
+  ВЫ УВИДЕТЕ: тестовые EnvoyFilter удалены; если их уже нет, команда сообщит
+  NotFound — это нормально после шага 5. HTTP 200.
+  Файл ~/envoyfilter-notes.md сохраните для самопроверки; временные YAML можно
+  оставить как артефакт.
+
+ЧТО ДАЛЬШЕ
+  EnvoyFilter — крайний инструмент: используйте его, когда возможностей VirtualService,
+  DestinationRule и Gateway недостаточно. Сначала проверяйте фильтр в proxy-config
+  и config_dump, потом — в трафике; после проверки удаляйте тестовые патчи.

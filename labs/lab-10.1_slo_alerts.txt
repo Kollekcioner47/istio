@@ -348,8 +348,8 @@ EOF
     k1 get configmap prometheus -n istio-system -o jsonpath='{.data.alerts}' | grep -c istio-slo
     curl -s -o /dev/null -w "%{http_code}\n" "http://$INGRESS_HOST/productpage"
   ВЫ УВИДЕТЕ: Alertmanager 1/1 Running, группа istio-slo в правилах, HTTP 200.
-  Дополнительно в Prometheus UI нет активных алертов, а в Alertmanager — resolved
-  (или история) двух тестовых алертов.
+  В Prometheus UI больше нет активных алертов, а в Alertmanager — ни одного активного
+  уведомления: после resolved алерт не остаётся в списке active.
 
 ЕСЛИ ЧТО-ТО ПОШЛО НЕ ТАК
 
