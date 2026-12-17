@@ -24,7 +24,8 @@
 
 ЧТО ПОНАДОБИТСЯ
   - metrics-server (ставится в setup-guide; без него не работают `kubectl top` и HPA).
-  - Образ fortio/fortio (скачивается из интернета один раз).
+  - Образы `fortio/fortio` и `mccutchen/go-httpbin:v2.14.1` (первый pull может
+    быть медленным; для класса прогреть заранее).
   - Свободные ресурсы на воркерах: тест создаёт несколько подов.
 
 ПРОВЕРКА СТЕНДА
@@ -136,9 +137,12 @@ spec:
             - containerPort: 8080
 EOF
 
-    k1 wait --for=condition=Ready pods --all -n tuned --timeout=120s
+    k1 wait --for=condition=Ready pods --all -n tuned --timeout=300s
   ЗАЧЕМ: аннотации применяются при инъекции sidecar — под должен быть создан после них.
   ВЫ УВИДИТЕ: под httpbin 2/2 Running.
+  Если под уже скачал образ, но остался не Ready, проверьте Events и удалите его:
+    k1 delete pod -n tuned -l app=httpbin --force --grace-period=0
+  После успешного pull под иногда остаётся в старом состоянии; новый под стартует с образом.
 
     k1 get pods -n tuned -o jsonpath='{.items[0].spec.containers[1].resources}{"\n"}'
     POD=$(k1 get pod -n tuned -l app=httpbin -o jsonpath='{.items[0].metadata.name}')
@@ -162,7 +166,7 @@ EOF
     k1 create namespace no-mesh
     k1 create deployment fortio-server -n no-mesh --image=fortio/fortio
     k1 expose deployment fortio-server -n no-mesh --port=8080
-    k1 wait --for=condition=Ready pods -n no-mesh --timeout=120s
+    k1 wait --for=condition=Ready pods --all -n no-mesh --timeout=300s
   ЗАЧЕМ: первый вариант — прямой вызов без прокси.
   ВЫ УВИДИТЕ: под fortio-server 1/1 Running.
 
@@ -177,7 +181,7 @@ EOF
     k1 label namespace with-sidecar istio.io/rev=1-25
     k1 create deployment fortio-server -n with-sidecar --image=fortio/fortio
     k1 expose deployment fortio-server -n with-sidecar --port=8080
-    k1 wait --for=condition=Ready pods -n with-sidecar --timeout=180s
+    k1 wait --for=condition=Ready pods --all -n with-sidecar --timeout=300s
 
     k1 get pods -n with-sidecar
   ВЫ УВИДИТЕ: под fortio-server 2/2 — приложение и istio-proxy.
@@ -259,6 +263,16 @@ EOF
   1. k1 get pods,svc -n no-mesh (или with-sidecar).
   2. Проверить, что сервис слушает 8080: k1 get endpoints fortio-server -n no-mesh.
   3. Повторить запуск клиента после того, как сервер Ready.
+
+ПРОБЛЕМА: k1 wait в tuned/no-mesh/with-sidecar истёк, под не Ready
+ПРИЧИНА: первый pull образов go-httpbin/fortio или под остался в старом состоянии
+после появления образа на узле.
+ЧТО ДЕЛАТЬ:
+  1. k1 get pods -n <ns> -o wide; k1 describe pod -n <ns> <pod> | tail -30.
+  2. Проверить события Pulling/ImagePullBackOff и наличие образа на узле.
+  3. Удалить зависший под: k1 delete pod -n tuned -l app=httpbin --force --grace-period=0
+     (для no-mesh/with-sidecar — -l app=fortio-server).
+  4. Для класса прогреть оба образа заранее.
 
 ПРОБЛЕМА: число кластеров после Sidecar не уменьшилось
 ПРИЧИНА: Sidecar не применился к поду или под не пересоздан.
